@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 progress = logging.getLogger("uvicorn.error")
 MAX_CAPTION_AGE = 30.0
 VERIFY_WINDOW = 2.0
+ACK_IDLE_GRACE = 2.0
+START_IDLE_GRACE = 8.0
+READY_MAX_AGE = 30.0
 
 RECOVERY = 'When clearly non-standing and idle, return naturally to a relaxed standing pose. If already standing or uncertain, wait.'
 
@@ -265,6 +268,10 @@ class Clip:
     revision: int
     goal: str
     deadline: float = 0.
+    dispatched_at: float = 0.
+    ready_at: float = 0.
+    observed_playing: bool = False
+    absent_since: float | None = None
     verify_after: bool = False
     transition_target: str | None = None
     transition_chain: bool = False
@@ -274,7 +281,7 @@ class Behavior:
     def __init__(self, ws, session, window):
         self.ws, self.session, self.window = ws, session, window
         self.mode = 'off'; self.policy = ''; self.revision = -1
-        self.busy = True; self.state_at = 0.; self.idle_since = None
+        self.busy = True; self.busy_reason = ''; self.state_at = 0.; self.idle_since = None
         self.caption = None; self.goal = ''; self.plan = ''; self.history = deque(maxlen=8)
         self.steps = deque(); self.playing_id = None
         self.next_at = 0.; self.pending = None; self.ready = None; self.worker = None
@@ -293,6 +300,8 @@ class Behavior:
     def state(self, event):
         mode, policy, rev, busy = (event.get(k) for k in ('mode', 'policy', 'revision', 'busy'))
         playing = event.get('playing_id')
+        reason = event.get('busy_reason','')
+        if reason not in ('renderer_unavailable','ui_busy','inactive','motion_loading','motion_playback','direct_control','speech_playback','music_playback','other_motion','manual_hold','engine_loading','engine_playback'):reason=''
         if mode not in ('off', 'recovery', 'autonomous') or not isinstance(policy, str) or len(policy)>2000 or type(rev) is not int or not 0<=rev<2**53 or type(busy) is not bool or (playing is not None and (not isinstance(playing,str) or len(playing)>64)):
             raise ValueError('Invalid behavior state')
         if rev < self.revision: return
@@ -308,6 +317,13 @@ class Behavior:
         if busy: self.idle_since = None
         elif self.idle_since is None and self.session.frames: self.idle_since = self.session.frames[-1]['time']
         self.mode, self.policy, self.revision, self.busy, self.state_at, self.playing_id = mode, policy, rev, busy, now, playing
+        self.busy_reason = reason if busy else ''
+        if self.pending:
+            p = self.pending
+            if playing == p.id:p.observed_playing = True
+            if not busy and playing is None:
+                if p.absent_since is None:p.absent_since = now
+            else:p.absent_since = None
 
     def ack(self, event):
         p = self.pending
@@ -343,7 +359,7 @@ class Behavior:
         return self.live_block(rev) is None
 
     def idle_block(self):
-        if self.busy: return 'client_busy'
+        if self.busy: return self.busy_reason or 'client_busy'
         if self.idle_since is None: return 'idle_pose_not_received'
         if self.session.frames and self.session.frames[-1]['seq'] <= self.finish_seq: return 'awaiting_post_playback_frame'
         return ''
@@ -434,19 +450,43 @@ class Behavior:
             await self.status('reconditioning')
             return
         self.ready = None; self.pending = clip; self.completed_id = None
-        clip.deadline = time.monotonic()+max(60,clip.duration+20)
+        clip.dispatched_at = time.monotonic()
+        clip.deadline = clip.dispatched_at + max(60,clip.duration+20)
+        clip.absent_since = None
         if self.finished_at is not None:
             self.metrics['gap_seconds'] = round(time.monotonic()-self.finished_at,3)
         self.finished_at = None
         await self.ws.send_json({'type':'behavior_motion','id':clip.id,'revision':clip.revision,'prompt':clip.prompt,'goal':clip.goal,'vrma':base64.b64encode(clip.data).decode('ascii')})
         await self.status('playback')
 
+    async def recover_stalled(self, now):
+        """Never infer successful playback from a missing ACK; re-observe instead."""
+        p = self.pending
+        reason = None
+        if p and now > p.deadline:
+            reason = 'completion_timeout'
+        elif (p and p.absent_since is not None and not self.busy and self.playing_id is None
+              and self.live(self.revision)
+              and now-p.absent_since >= ACK_IDLE_GRACE
+              and (p.observed_playing or now-p.dispatched_at >= START_IDLE_GRACE)):
+            reason = 'completion_ack_missing'
+        elif (self.ready and not p and self.ready.ready_at and
+              now-max(self.ready.ready_at,self.next_at) > READY_MAX_AGE):
+            reason = 'prefetch_expired'
+        if not reason:return False
+        self.discard()
+        self.caption = None
+        self.plan = ''
+        self.next_at = now + .5
+        progress.warning('Autonomous recovery session=%s revision=%s reason=%s',self.session.id[:8],self.revision,reason)
+        await self.status('recovering',reason)
+        return True
+
     async def tick(self):
         while True:
             await asyncio.sleep(.05)
             if self.mode == 'off': continue
-            if self.pending and time.monotonic()>self.pending.deadline:
-                self.discard(); self.next_at=time.monotonic()+.5
+            if await self.recover_stalled(time.monotonic()):continue
             if self.worker and self.worker.done():
                 await asyncio.gather(self.worker, return_exceptions=True); self.worker=None
             blocked = self.live_block(self.revision)
@@ -456,6 +496,9 @@ class Behavior:
             if self.ready:
                 if self.pending: await self.status('prefetched')
                 elif self.eligible(self.revision) and time.monotonic()>=self.next_at: await self.dispatch()
+                elif self.busy:await self.status('busy',self.busy_reason or 'prefetched_client_busy')
+                elif not self.eligible(self.revision):await self.status('pose',self.idle_block())
+                else:await self.status('waiting','planned_pause')
                 continue
             if self.worker: continue
             if self.pending:
@@ -574,6 +617,7 @@ class Behavior:
             self.metrics['generation_seconds']=round(time.monotonic()-started,3)
             self.working_prompt=''
             self.ready=Clip(uuid.uuid4().hex,data,d['prompt'],d['wait'],initial,end,origin,d['duration'],rev,self.goal,verify_after=d.get('verify_after',False),transition_target=d.get('transition_target'),transition_chain=d.get('transition_chain',False))
+            self.ready.ready_at=time.monotonic()
             if not self.pending and self.eligible(rev) and time.monotonic()>=self.next_at:await self.dispatch()
             else:await self.status('prefetched')
         except asyncio.CancelledError: raise

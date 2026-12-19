@@ -98,9 +98,10 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
             end,positions=item;last=end;epoch=s.epoch;last_checkpoint=checkpoint
             try:
                 started=time.monotonic()
-                response=await backend.post('/v1/motions/describe-poses',json={'positions':positions,'detailed':MODELS[model]=='m2dt'})
-                try: result=json.loads(await read_limited(response,2*1024**2))
-                finally: await close_response(response)
+                async with asyncio.timeout(30):
+                    response=await backend.post('/v1/motions/describe-poses',json={'positions':positions,'detailed':MODELS[model]=='m2dt'})
+                    try: result=json.loads(await read_limited(response,2*1024**2))
+                    finally: await close_response(response)
                 if s.epoch!=epoch:continue
                 text=result['text']
                 if not isinstance(text,str):raise ValueError('Invalid recognition response')
@@ -112,7 +113,7 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
                 event={'type':'caption','start':end-span_needed,'end':end,'text':text,'model':model}
                 if mailbox.full():mailbox.get_nowait()
                 mailbox.put_nowait((epoch,event))
-            except (HTTPException,ValueError,KeyError,httpx.HTTPError) as e:
+            except (HTTPException,ValueError,KeyError,httpx.HTTPError,TimeoutError) as e:
                 progress.warning('Pose recognition failed session=%s error=%s', s.id[:8], type(e).__name__)
                 await ws.send_json({'type':'recognition_error','detail':getattr(e,'detail','Invalid recognition response')})
     finally:
