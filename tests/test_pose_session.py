@@ -63,3 +63,61 @@ def test_pose_only_client_cannot_send_old_behavior_controls():
             ws.send_json(dict(type='behavior_state',mode='autonomous',policy='',revision=1,busy=False))
             with pytest.raises(WebSocketDisconnect) as exc:ws.receive_json()
             assert exc.value.code==1008
+
+
+def test_recognition_hop_skips_interpolation(monkeypatch):
+    import asyncio
+    import httpx
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from motion_api.pose_session import Session, recognize_loop
+
+    async def run():
+        s = Session()
+        for i in range(5):
+            s.add(sample(i, i/20))
+        window = s.window
+        calls = []
+        def counted(seconds):
+            calls.append(seconds)
+            return window(seconds)
+        monkeypatch.setattr(s, 'window', counted)
+        backend = SimpleNamespace(post=AsyncMock(side_effect=lambda *a, **kw: httpx.Response(200,json={'text':'moving'})))
+        ws = SimpleNamespace(send_json=AsyncMock())
+        task = asyncio.create_task(recognize_loop(ws,s,backend,.2,.2,'mg-motionllm-m2t','en'))
+        try:
+            await asyncio.sleep(0)
+            assert backend.post.await_count == 1
+            for i in range(5,8):
+                s.add(sample(i,i/20))
+                await asyncio.sleep(0)
+            assert calls == [.2]
+            s.add(sample(8,.4))
+            await asyncio.sleep(0)
+            assert calls == [.2,.2]
+            assert backend.post.await_count == 2
+            # Resetting pose history must bypass the old hop clock.
+            s.add(sample(9,2.0))
+            await asyncio.sleep(0)
+            assert s.epoch == 1 and calls == [.2,.2,.2]
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(run())
+
+
+def test_validated_pose_projection_does_not_revalidate_or_alias(monkeypatch):
+    import motion_api.pose as pose
+    value=sample(0,0)
+    value['rotations']['hips']=[0,.1,0,.995]
+    checked=frame(value)
+    expected=ardy_pose({k:checked[k] for k in ('rotations','hipsOffset')})
+    def forbidden(*args):
+        pytest.fail('validated pose was checked twice')
+    monkeypatch.setattr(pose,'legacy_pose',forbidden)
+    result=pose.ardy_pose(checked,validated=True)
+    assert set(result['rotations'])==set(ARDY_BONES)
+    assert result['rotations']['hips']==pytest.approx(expected['rotations']['hips'],abs=1e-14)
+    result['rotations']['hips'][1]=0
+    result['hipsOffset'][1]=1
+    assert checked['rotations']['hips'][1]!=0 and checked['hipsOffset'][1]==0

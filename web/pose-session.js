@@ -53,13 +53,13 @@ export class PoseSession {
     else if(['behavior_status','behavior_error','recognition_error'].includes(e.type))this.onBehaviorStatus?.(e);
   }
   tick(){
-    if(!this.authenticated()){this.close();return;}
+    if(!this.authenticated()){if(this.socket)this.close();return;}
     const mode=!!this.recognize();
     if(this.socket&&this.mode!==mode)this.close();
+    if(!this.socket&&performance.now()<this.retry)return;
     let p;try{p=this.sample(++this.seq,performance.now()/1000);}catch{return;}
-    if(!p){this.close();return;}
+    if(!p){if(this.socket)this.close();return;}
     if(!this.socket){
-      if(performance.now()<this.retry)return;
       this.mode=mode;this.resetWire();
       const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/v1/motions/poses/realtime`);this.socket=ws;
       ws.onopen=()=>{if(this.socket===ws)this.authenticate(ws,{type:'start',version:1,recognize:mode,behavior_version:2});};

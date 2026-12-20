@@ -63,3 +63,18 @@ def test_duplex_cancels_peer_and_waits_for_cleanup():
         await relay_pair(upload, download)
         assert cleaned.is_set()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('limit', [2, 3])
+def test_buffered_response_closed_on_success_and_size_error(limit):
+    from motion_api.transport import read_and_close
+    async def run():
+        pieces=Pieces([b'a',b'bc'])
+        response=httpx.Response(200,stream=pieces)
+        if limit==2:
+            with pytest.raises(ResponseTooLarge):
+                await read_and_close(response,limit)
+        else:
+            assert await read_and_close(response,limit)==b'abc'
+        assert pieces.closed
+    asyncio.run(run())

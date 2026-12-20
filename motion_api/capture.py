@@ -10,8 +10,9 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
+from .backend import send_request
 from .transport import (MAX_CONTROL_RESPONSE, UpstreamStream, close_response,
-                        read_limited, relay_pair, ResponseTooLarge)
+                        read_and_close, relay_pair, ResponseTooLarge)
 
 PREFIX = '/v1/motions/captures'
 CAMERA_PATH = re.compile(PREFIX + r'/[0-9a-f]{32}/camera')
@@ -79,10 +80,7 @@ class CaptureBackend:
             return {'status': 'unavailable', 'models': []}
 
     async def request(self, method, suffix='', payload=None, timeout=None):
-        b = self.backend
-        if not b.url:
-            raise HTTPException(503, 'Capture backend disabled')
-        options = {'headers': b.headers}
+        options = {}
         if payload is not None:
             options['json'] = payload
         if timeout is not None:
@@ -91,20 +89,12 @@ class CaptureBackend:
         # and downstream disconnects govern the streaming lifetime.
         if suffix.endswith('/stream'):
             options['timeout'] = httpx.Timeout(None, connect=5)
-        try:
-            req = b.client.build_request(method, b.url + PREFIX + suffix, **options)
-            r = await b.client.send(req, stream=True)
-        except httpx.TimeoutException as e:
-            raise HTTPException(504, 'Capture backend timeout') from e
-        except httpx.HTTPError as e:
-            raise HTTPException(503, 'Capture backend unavailable') from e
+        r = await send_request(self.backend, method, PREFIX + suffix, label='Capture backend', **options)
         if not r.is_success:
             try:
-                detail = json.loads(await read_limited(r, MAX_CONTROL_RESPONSE)).get('detail')
+                detail = json.loads(await read_and_close(r, MAX_CONTROL_RESPONSE)).get('detail')
             except (ValueError, httpx.HTTPError, AttributeError):
                 detail = None
-            finally:
-                await close_response(r)
             code = r.status_code if r.status_code in (400,404,409,413,415,422,429,503,504) else 502
             raise HTTPException(code, detail if isinstance(detail,str) else 'Capture backend rejected request')
         return r
@@ -112,23 +102,19 @@ class CaptureBackend:
     async def json(self, method, suffix='', payload=None, timeout=None):
         r = await self.request(method, suffix, payload, timeout)
         try:
-            data = json.loads(await read_limited(r, MAX_CONTROL_RESPONSE))
+            data = json.loads(await read_and_close(r, MAX_CONTROL_RESPONSE))
             if data is not None and not isinstance(data, dict):
                 raise ValueError('Expected object')
             return data
         except (ValueError,httpx.HTTPError) as e:
             raise HTTPException(502, 'Invalid capture backend response') from e
-        finally:
-            await close_response(r)
 
     async def file(self, id, limit):
         r = await self.request('GET', '/' + capture_id(id) + '/file')
         try:
-            return await read_limited(r, limit)
+            return await read_and_close(r, limit)
         except ResponseTooLarge as exc:
             raise HTTPException(413, 'VRMA exceeds storage limit') from exc
-        finally:
-            await close_response(r)
 
 
 def create_capture_router():

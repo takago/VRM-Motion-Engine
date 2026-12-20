@@ -1,14 +1,14 @@
 # システム構成と開発
 
-[READMEに戻る](../README.md) · [既存環境の設定](setup.md) · [過去の統合メモ](../INTEGRATION-NOTES.md)
+[README](../README.md) · [導入・運用](setup.md) · [CHANGELOG](../CHANGELOG.md)
 
 ## 実行構成
 
-APIはCPUで動作します．4バックエンドをGitサブモジュールで管理し，voice-to-vrmaはAPI内のPythonライブラリ，他の3つは独立コンテナとして動きます．
+EngineはCPUで動作し，4バックエンドを固定Gitサブモジュールとして管理します．voice-to-vrmaはEngine内のPythonライブラリ，他の3つは独立コンテナです．生成・認識・映像のHTTP APIは専用Composeネットワークに置き，SRTは映像バックエンドに直接送ります．
 
 ```mermaid
 flowchart TB
-    client["VRMアプリ / Unity / Web / MCP"] --> api["VRM-Motion-Engine :28003"]
+    client["VRM client / WebConsole / MCP"] --> api["VRM-Motion-Engine :28003"]
     subgraph stack["Docker Compose"]
       api --> gen["text-to-vrma :8787 / GPU"]
       api --> rec["vrma-to-text :28002 / CPU or GPU"]
@@ -16,15 +16,30 @@ flowchart TB
       api --- voice["voice-to-vrma / Python library"]
       voice --> gen
     end
+    api --> llm["Motion LLM / translation"]
     voice --> external["ASR / LLM API"]
     camera["SRT / network video"] --> cap
 ```
 
-生成・認識・キャプチャのHTTP APIは専用Composeネットワーク内にあり，ブラウザはゲートウェイに接続します．SRTはキャプチャに直接届きます．音声指示はASR・LLMで英語の指示へ変換し生成側へ渡します．キャプチャはLLMを使いません．
+## ソースコード
 
-## テストと開発
+| 場所 | 内容 |
+|---|---|
+| `motion_api/server.py` | FastAPIの初期化・生成・認識・配信 |
+| `motion_api/behavior.py` / `pose_session.py` / `pose.py` | 自律行動，姿勢セッション，姿勢検証 |
+| `motion_api/backend.py` / `transport.py` | HTTP通信とストリームの共通処理 |
+| `motion_api/settings.py` / `*_env.py` / `env_values.py` | 設定と検証 |
+| `motion_api/voice*.py` / `capture.py` / `mcp_api.py` | 音声・映像・MCP |
+| `web/` | WebConsoleのモジュール，Nodeテスト |
+| `motion_api/ui/` | HTML/CSS，静的JS，生成済み `app.js`，サンプル素材 |
+| `tests/` | Pythonテスト |
+| `backends/` | 固定Gitサブモジュール |
 
-両バックエンドの準備が整ったら `make test` を実行します．通常とストリームで各1回生成し，生成したVRMAで通常の認識，SSE，WebSocketを確認します．認識文の正確さは検査しません．
+通常のGitクローンで `make modules` を実行します．差分パッチはGitクローンに適用します．アーカイブにはサブモジュール実体・Git参照がないため，単独で完全なビルドはできません．不要なファイル分割は避け，重複する処理を既存の責務内で共通化します．通信プロトコルとバックエンドの固定先は意図せず変更しないでください．
+
+## ローカルテスト
+
+Python 3.12とNode.js 22を使う例です．
 
 ```bash
 python3.12 -m venv .venv
@@ -33,16 +48,39 @@ make modules
 python -m pip install -r requirements.txt pytest
 python -m pip install ./backends/voice-to-vrma
 python -m pytest -q
+make test-ui
 ```
 
-単体テストはGPUやモデルを必要としません．モデルと各バックエンドの利用条件はそれぞれの配布元で確認してください．
+Pythonのテストは主に模擬バックエンドを使います．実際のモデル推論やブラウザ操作の検証とは別です．MCP・音声依存関係がない場合は全テストを実行できません．
 
-WebUI用のJavaScript，モデル，サンプルはリポジトリに収録しているため，起動時にNode.jsや外部CDNは必要ありません．開発時はNode.js 22以降で `cd web && npm ci && npm run build` を実行すると，描画用スクリプトとMiloを再生成できます．[依存ライブラリのライセンス](../motion_api/ui/NOTICE.txt) も同梱しています．
+## WebConsoleのビルド
 
-## 旧開発ZIPからの移行（通常のGitクローンには不要）
+```bash
+make build-ui
+make test-ui
+```
 
-### v0.8.3 開発ZIPからの初回移行
+`web/app.js` 等がソースです．`motion_api/ui/app.js` はesbuildの生成物なので手動編集しません．Dockerfileはロックファイルに従って自動で再ビルドします．直接Pythonで起動するときは事前に `make build-ui` で生成物を更新します．JavaScriptソース変更をリリースする場合は生成物も更新し，ブラウザを再読み込みして確認してください．`npm run build` はMilo素材とライセンス情報の再生成も含むため，通常のJS改修には `make build-ui` を使用します．
 
-ZIPにはGitのgitlink（サブモジュールの参照情報）が含まれないため，既存のGitクローンにソースを適用した後，一度だけ `make register-voice` を実行してください．これは公開タグのコミットを照合し，submoduleを登録して `.gitmodules` とgitlinkをステージします．`make modules` と `make up-api` でビルドできます．既存の2つのsubmoduleは変更しません．v0.8.0開発版から移行する場合は，旧 `vendor/voice-to-vrma` を確認して削除してください．
+## 稼働中サービスの確認
 
-video-to-vrmaの開発ZIPからの移行は [CAPTURE.md](../CAPTURE.md) を参照してください．
+```bash
+make status
+make test
+make test-mcp
+```
+
+`make test` は生成・認識の通常API，SSE，認識WebSocketを実際に呼び出します．必要な推論バックエンドの準備後に実行してください．`make test-mcp` は稼働中のMCP接続を試験します．
+
+## リリース前の確認
+
+- [ ] Python全テスト・Nodeテスト・生成済みWebConsoleのビルド
+- [ ] Dockerビルドと既存 `.env`・モデル・Compose名を維持した更新
+- [ ] WebConsoleのVRM/VRMA読み込み，手動生成，認識，連続生成
+- [ ] 自律行動・立位復帰・再生完了通知・方針変更・割り込み・切断再接続
+- [ ] マイク連続指示，音声ファイル，ASR/LLM，カメラ，SRT，録画
+- [ ] FusionVRM v0.48.0・MotionAI-DotNet v0.5.0との互換性
+- [ ] REST/SSE/WebSocket/MCP，設定の永続化，認証，外部バックエンド
+- [ ] Git差分・サブモジュール固定先・日英README・CHANGELOGの確認
+
+テスト結果は実際に実行した範囲を区別してリリースノートに記載します．GPUや実機接続が未確認の場合は明記します．

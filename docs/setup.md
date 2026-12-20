@@ -1,6 +1,6 @@
-# 導入・設定・トラブルシューティング
+# 導入・運用ガイド
 
-[READMEに戻る](../README.md) · [キャプチャ詳細](../CAPTURE.md) · [音声設定](voice.md)
+[READMEに戻る](../README.md) · [キャプチャ詳細](../CAPTURE.md) · [音声設定](voice.md) · [統合設定](configuration.md) · [旧環境の移行](migration.md)
 
 ## Dockerの事前確認
 
@@ -17,6 +17,20 @@ docker run --rm --gpus all ubuntu:24.04 nvidia-smi
 
 Dockerのソケット権限がない場合は，管理者が適切な権限を設定してください．通常のDockerで `docker` グループを使用する場合は `sudo usermod -aG docker "$USER"` を実行して再ログインします（同グループはroot相当の権限を持ちます）．NVIDIAランタイムエラーの場合は [NVIDIA Container Toolkit公式導入手順](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) を参照します．Dockerの再起動は他の稼働中サービスに影響する場合があります．
 
+## 新規導入
+
+```bash
+git clone --recurse-submodules https://github.com/takago/VRM-Motion-Engine.git
+cd VRM-Motion-Engine
+make init
+make config
+make up
+```
+
+`make init` は `.env` にモーション用キーと管理者キーを生成し，標準モデルディレクトリを準備します．既存の `.env` は上書きしません．映像も利用する場合は `make up-all`，認識もGPUで実行する場合は `GPU=1` を追加します．`make config` は解決されたCompose設定と音声・映像設定を検証するもので，外部APIへの接続や管理画面の保存済み設定全体を検証するものではありません．
+
+WebConsoleは `http://127.0.0.1:28003/` です．遠隔サーバでは手元の端末で `ssh -N -L 28003:127.0.0.1:28003 user@server` を実行して同じURLを開けます．マイクとブラウザカメラにはHTTPSまたはlocalhostが必要です．
+
 ## 既存環境の更新
 
 既存のGitクローン内で実行します．未コミットの変更やサブモジュール内の変更がないことを確認してください．
@@ -24,7 +38,9 @@ Dockerのソケット権限がない場合は，管理者が適切な権限を�
 ```bash
 git status
 git submodule status
-cp -p .env "$HOME/VRM-Motion-Engine.env.backup-$(date +%Y%m%d-%H%M%S)"
+docker compose ls
+# 必要なら .env の COMPOSE_PROJECT_NAME を既存のプロジェクト名に固定
+(umask 077; cp .env "$HOME/VRM-Motion-Engine.env.backup-$(date +%Y%m%d-%H%M%S)")
 make update
 make init
 ```
@@ -34,11 +50,11 @@ make init
 
 ```bash
 make config
-make up-all
+make up  # 従来の起動コマンドに置き換える
 make status
 ```
 
-認識をGPUで使用していた場合は `make up-all GPU=1` にします．キャプチャが不要なら従来どおり `make up`（または `make up GPU=1`）で起動し，`VIDEO_ENABLED=0` にします．サービスを減らす場合は先に `make down` を実行します．同じComposeプロジェクト・モデル保存先を使用し，`.env` の秘密情報をコミットしないでください．
+認識をGPUで使用していた場合は従来の起動コマンドに `GPU=1` を追加します．キャプチャが不要なら `make up`（または `make up GPU=1`）で起動し，`VIDEO_ENABLED=0` にします．サービスを減らす場合は先に `make down` を実行します．同じComposeプロジェクト・モデル保存先を使用し，`.env` の秘密情報をコミットしないでください．
 
 ## キャプチャ設定
 
@@ -65,7 +81,7 @@ docker compose --profile recognition logs --tail=80 vrma-to-text
 
 生成・認識・キャプチャでそれぞれ1台のGPUを選べます．生成コンテナには指定したGPUだけを公開します．さらに，text-to-vrma側でもLLM2Vecが推論時にロード先のデバイスを使い続けるようにしています．
 
-既存環境の更新は下記の手順を参照してください．保存済みのモデルは同じComposeプロジェクトと保存先を維持すれば再利用できます．
+既存環境の更新は [更新手順](#既存環境の更新) を参照してください．保存済みのモデルは同じComposeプロジェクトと保存先を維持すれば再利用できます．
 
 ```bash
 nvidia-smi --query-gpu=index,name,memory.total,uuid --format=csv
@@ -96,7 +112,7 @@ docker compose -f compose.yaml -f compose.gpu.yaml --profile recognition exec vr
 
 ### 認識モデルの切り替え
 
-WebUIの選択欄は，解析に使うモデルを指定します．認識サーバーが起動時に読み込むモデルは，`.env` の `VRMA_MODE` で決まります．
+WebConsoleの選択欄は，解析に使うモデルを指定します．認識サーバーが起動時に読み込むモデルは，`.env` の `VRMA_MODE` で決まります．
 
 | `VRMA_MODE` | 解析に使えるモデル | APIの `model` |
 |---|---|---|
@@ -127,6 +143,11 @@ WebUIの選択欄は，解析に使うモデルを指定します．認識サー
 | `make up-all GPU=1` | API，生成・認識・キャプチャ（GPU） |
 | `make down` | 全サービスを停止・削除．モデルは保持 |
 | `make update` | Gitをfast-forwardで更新し，固定先のサブモジュールを取得 |
+| `make help` | 利用可能な操作の一覧 |
+| `make config` | Compose・音声・映像設定の検証 |
+| `make status` / `make logs` | 稼働状況・ログ（Ctrl+Cで表示だけ終了） |
+| `make apply-settings` | 管理設定をホスト側のCompose設定へ出力 |
+| `make test` / `make test-mcp` | 稼働中サービスに対するスモークテスト |
 
 起動するサービスを減らす場合は，先に `make down` を実行します．`make update` 後は希望の構成で起動し直します． 部分更新では全プロファイルを認識させ，対象サービスのみを `--no-deps` 付きで更新します．他の稼働中のコンテナを削除しないよう `COMPOSE_REMOVE_ORPHANS=false` を指定します．`make up-api` は停止済みのバックエンドを起動しないので，必要なサービスが停止している場合は `make up` または `make up-all` を実行してください．ローカルキャプチャが稼働しAPIで有効な場合はAPI単体更新でもその状態を引き継ぎます．`VIDEO_ENABLED=0 make up-api` で明示的に無効化できます（管理設定の上書きがある場合はそちらが優先）．
 
@@ -135,6 +156,8 @@ WebUIの選択欄は，解析に使うモデルを指定します．認識サー
 生成・キャプチャのモデルはComposeの名前付きボリュームに，認識側は既定で `./models` に残ります．`docker compose down -v` はモデル用ボリュームを削除するため通常の更新では使用しません．過去のプロジェクトの生成用ボリュームは自動では引き継がれません．同じGPUで既存サーバーを動かしている場合はメモリ使用量に注意してください．
 
 ## 設定
+
+管理画面，LLM・ASR，言語，保存設定の優先順位は [統合設定](configuration.md) を参照してください．
 
 - 既定の公開先は `127.0.0.1:28003` です．`MOTION_HOST` と `MOTION_PORT` で変更できます．別マシンから使う場合はTLS終端とアクセス制限を用意してください．
 - `MOTION_API_KEY` がクライアント用のキーです．OpenAI-Compat-Gateway経由ではバックエンドキーによるパススルーを想定しています．SSEはプロキシの応答バッファリングを無効にし，WebSocketはUpgrade中継が必要です．

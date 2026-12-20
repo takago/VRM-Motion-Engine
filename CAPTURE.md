@@ -27,7 +27,7 @@ Captureを無効にする場合は `VIDEO_ENABLED=0` とし，`make down` の後
 `CAPTURE_BIND_IP` をサーバの LAN IP に設定し，UDP のアクセスを制限してください．
 
 `CAPTURE_SOURCES` は管理者が登録する JSON マッピングです．既定では `camera` が
-SRT 受信ソース（WebUI 表示名は `SRT-stream`）です．RTSP 等も登録できます．
+SRT 受信ソース（WebConsole 表示名は `SRT-stream`）です．RTSP 等も登録できます．
 RTP/UDP を追加する場合，コンテナに必要な UDP ポートを個別に公開してください．
 ユーザが API リクエストで任意の URL を指定することはできません．
 
@@ -44,16 +44,18 @@ make up-all
 make up-all GPU=1
 ```
 
-`make up` は従来どおり generation と recognition を起動します．
+`make up` は generation と recognition を起動し，明示的な `VIDEO_ENABLED=1` と内部URLが指定されていれば capture も起動します．
 `make down` は Capture を含む統合コンテナを停止します．
 Capture のモデルは `capture-data` ボリュームに保持されます．単体版の `model-cache`
 とは別ボリュームなので，初回は重みの再取得が発生する可能性があります．
 
-統合版の WebUI は `http://127.0.0.1:28003/` です．
+統合版の WebConsole は `http://127.0.0.1:28003/` です．
 video-to-vrma の 28004/TCP は Compose ネットワーク内だけで公開し，
 単体版 WebUI は統合利用時にはアクセスさせません．
 
-## WebUI
+<a id="webui"></a>
+
+## WebConsole
 
 1. API接続で `MOTION_API_KEY` を入力します．
 2. `Capture` タブを開きます．Camera / SRT-stream / 登録済みストリームが表示されます．
@@ -90,23 +92,18 @@ VRMAチャンクは従来通りバックエンドが生成し，外部クライ�
 
 Camera WebSocket のネイティブクライアントは Upgrade 時に `Authorization: Bearer <MOTION_API_KEY>` を送信します．接続後の認証 JSON は不要です．
 `ready` を受信してから JPEG を送り，以後 `ack` を待ちます（最大 2 MiB）．URL にキーは含めません．
-任意の Authorization ヘッダを設定できない同一オリジンの内蔵 WebUI では，直接接続時に限り従来の初回 JSON `{"api_key":"MOTION_API_KEYの値"}` を利用できます．外部の汎用ゲートウェイ経由では Bearer ヘッダ方式を使ってください．不正な Authorization ヘッダは JSON 認証にフォールバックしません．
+任意の Authorization ヘッダを設定できない同一オリジンの内蔵 WebConsole では，直接接続時に限り従来の初回 JSON `{"api_key":"MOTION_API_KEYの値"}` を利用できます．外部の汎用ゲートウェイ経由では Bearer ヘッダ方式を使ってください．不正な Authorization ヘッダは JSON 認証にフォールバックしません．
 Engine と内部 video-to-vrma バックエンド間の既存認証プロトコルは変更していません．
 ブラウザの Origin は同一ホストに制限しています．リバースプロキシは公開 Host を維持し，
-WebSocket Upgrade と SSE の非バッファリングを許可してください．既存認識 WebSocket の認証は変更していません．
+WebSocket Upgrade と SSE の非バッファリングを許可してください．認識用WebSocketは [APIガイド](docs/api.md) を参照してください．
 
 ### MCP
 
-`capture_sources`, `start_capture`, `capture_status`, `stop_capture`, `download_capture` を追加しました．
+`capture_sources`, `start_capture`, `capture_status`, `stop_capture`, `download_capture` を利用できます．
 MCP から開始できるのは登録済みネットワーク映像ソースのみです．
 録画完了後の `download_capture` は既存の一時署名付きURL（16 MiB上限）を返します．
 より大きな録画は REST の `/file` を使用してください．
 
-## 検証状況
+## 動作確認
 
-- Capture REST / SSE / WebSocket 中継の模擬バックエンドテストを実施．
-- video-to-vrma v0.1.3 の既存単体テストを実施．
-- GPU，Docker，ブラウザの実表示，MCP / voice 依存関係を含む全体テストは実機で確認が必要です．
-- WebUI のビルド済み `motion_api/ui/app.js` は既存 bundle にビューア連携部を追加し，
-  同じ変更を `web/app.js` に反映しています．npm 依存関係を取得できなかったため再バンドルは未検証です．
-  次に WebUI を編集する際は `cd web && npm ci && npm run build` を実行してください．
+`make status` と `make logs` でサービスを確認し，WebConsoleまたはRESTで開始・停止・録画・再生・認識を試します．SRTはEngineを経由せずキャプチャサービスに直接送信します．GPU・実映像・ブラウザ・MCPを含む検証手順は [開発ガイド](docs/development.md) を参照してください．

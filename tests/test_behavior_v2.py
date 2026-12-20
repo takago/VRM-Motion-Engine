@@ -22,7 +22,7 @@ def clip(b,**kw):
 def test_transient_busy_preserves_plan_and_recognition():
     b,_,_=setup();b.ready=clip(b);b.steps.append({'action':'move'})
     state(b,3,True,busy_reason='ui_busy');assert b.ready and b.steps and not b.eligible(1)
-    state(b,4,False);assert b.ready and b.eligible(1) and b.caption_state() is None
+    state(b,4,False);assert b.ready and b.eligible(1) and b.caption_status()[0] is None
     state(b,3,True);assert not b.busy # stale state must not undo a later state
 
 
@@ -43,16 +43,16 @@ def test_exact_completion_boundary_and_duplicate_snapshot():
     assert b.pending is None and b.finish_seq==2 and b.eligible(1)
     assert b.verification_since==1.1 and b.checkpoint_seq==2
     state(b,6,False,last_terminal=terminal);assert list(b.history)==['wave']
-    b.caption=(3.2,1.2,'standing');b.caption_seq=(2,3);assert b.caption_state()=='recognition'
-    b.caption_seq=(3,40);assert b.caption_state() is None
+    b.caption=(3.2,1.2,'standing');b.caption_seq=(2,3);assert b.caption_status()[0]=='recognition'
+    b.caption_seq=(3,40);assert b.caption_status()[0] is None
 
 
 def test_revision_and_uncertain_require_fresh_observation(monkeypatch):
     async def run():
         b,_,_=setup();p=AsyncMock(return_value=behavior.decision({'action':'wait','posture_status':'uncertain','wait':2}));monkeypatch.setattr(behavior,'plan',p)
         await b.run(1,'standing');assert b.wait_caption_id==1 and b.wait_kind=='posture_uncertain'
-        assert b.caption_state()=='recognition' and b.caption_detail()=='awaiting_new_recognition'
-        b.caption_id+=1;assert b.caption_state() is None
+        assert b.caption_status()[0]=='recognition' and b.caption_status()[1]=='awaiting_new_recognition'
+        b.caption_id+=1;assert b.caption_status()[0] is None
         b.state(dict(mode='autonomous',policy='other',revision=2,busy=False,state_seq=3));assert b.caption is None
     asyncio.run(run())
 
@@ -81,3 +81,28 @@ def test_legacy_state_and_missing_boundary_rejected():
         b.state(dict(mode='autonomous',policy='walk naturally',revision=1,busy=False))
     b.ack(dict(id='clip',revision=1,status='finished'))
     assert b.pending and not b.history
+
+
+def test_status_snapshot_tracks_metric_changes():
+    async def run():
+        b,_,ws=setup()
+        await b.status('waiting','planned_pause')
+        await b.status('waiting','planned_pause')
+        assert ws.send_json.await_count==1
+        b.metrics['recognition_seconds']=.25
+        await b.status('waiting','planned_pause')
+        await b.status('waiting','planned_pause')
+        assert ws.send_json.await_count==2
+        assert ws.send_json.call_args.args[0]['metrics']=={'recognition_seconds':.25}
+    asyncio.run(run())
+
+
+def test_caption_acceptance_preserves_revision_and_counter():
+    b,_,_=setup()
+    previous=b.caption
+    assert not b.accept_caption(0,2.,1.,'old',1,2,.1)
+    assert not b.accept_caption(1,2.,1.,' ',1,2,.1)
+    assert b.caption==previous and b.caption_id==1
+    assert b.accept_caption(1,2.,1.,'new',1,2,.12345)
+    assert b.caption==(2.,1.,'new') and b.caption_seq==(1,2)
+    assert b.caption_id==2 and b.metrics['recognition_seconds']==.123

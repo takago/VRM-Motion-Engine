@@ -43,7 +43,7 @@ def context():
     s=Session();s.add(sample(0,1));s.add(sample(1,1.05))
     backend=SimpleNamespace(post=AsyncMock(side_effect=generate))
     ws=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(backends={'generation':backend})),send_json=AsyncMock())
-    b=behavior.Behavior(ws,s,4)
+    b=behavior.Behavior(ws,s)
     state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
     return b,backend,ws
 
@@ -118,12 +118,12 @@ def test_slow_recognition_while_idle():
     b.idle_since=1.0
     b.session.frames[-1]['time']=15.0
     observe(b,(5.0,1.0,'standing still'))
-    assert b.caption_state() is None
+    assert b.caption_status()[0] is None
     observe(b,(5.0,.5,'standing still'))
-    assert b.caption_state() is None  # v2 accepts recent observations across idle transitions
+    assert b.caption_status()[0] is None  # v2 accepts recent observations across idle transitions
     observe(b,(5.0,1.0,'standing still'))
     b.session.frames[-1]['time']=36.0
-    assert b.caption_state()=='stale_recognition'
+    assert b.caption_status()[0]=='stale_recognition'
 
 def test_planning_failure_reports_stage(monkeypatch):
     async def run():
@@ -553,7 +553,7 @@ def test_short_checkpoint_recognition_uses_actual_post_finish_frames(monkeypatch
                 while b.caption is None: await asyncio.sleep(.01)
             payload=rec.post.call_args.kwargs['json']['positions']
             assert len(payload)==41 and payload[0][0][0]==pytest.approx(1.05)
-            assert b.caption[1]==pytest.approx(1.05) and b.caption_state() is None
+            assert b.caption[1]==pytest.approx(1.05) and b.caption_status()[0] is None
         finally:
             task.cancel();await asyncio.gather(task,return_exceptions=True)
     asyncio.run(run())
@@ -643,4 +643,24 @@ def test_upright_at_dispatch_drops_prefetched_recovery(monkeypatch):
         state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
         await b.dispatch()
         assert not b.ready and not b.pending and not b.steps
+    asyncio.run(run())
+
+
+def test_tick_does_not_convert_pose_while_waiting_for_caption(monkeypatch):
+    from unittest.mock import Mock
+    async def run():
+        b,backend,ws=context()
+        pose=Mock(wraps=b.pose)
+        monkeypatch.setattr(b,'pose',pose)
+        task=asyncio.create_task(b.tick())
+        try:
+            for _ in range(30):
+                if ws.send_json.await_count: break
+                await asyncio.sleep(.01)
+            assert ws.send_json.await_count and ws.send_json.call_args.args[0]['stage']=='recognition'
+            pose.assert_not_called()
+            backend.post.assert_not_called()
+        finally:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+            await b.close()
     asyncio.run(run())

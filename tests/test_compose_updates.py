@@ -133,3 +133,37 @@ def test_default_model_dir_on_startup(fake_compose, tmp_path, target):
         marker.write_text('existing model')
         run(fake_compose, target, cwd=checkout)
         assert marker.read_text() == 'existing model'
+
+
+def test_config_resolves_once_and_propagates_errors(tmp_path):
+    fake = tmp_path / 'docker'
+    log = tmp_path / 'config.log'
+    fake.write_text('''#!/usr/bin/env python3
+import os, sys
+with open(os.environ['CALLS'], 'a') as f:
+    f.write('config\\n')
+print(os.environ['CONFIG_JSON'])
+sys.exit(int(os.environ.get('CONFIG_EXIT', '0')))
+''')
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(tmp_path) + ':' + os.environ['PATH'],
+               CALLS=str(log), CONFIG_JSON=json.dumps({'services': {'motion-api': {
+                   'environment': {'VOICE_ENABLED': '0', 'VIDEO_ENABLED': '0',
+                                   'MOTION_API_KEY': 'never-print-this-key'}}}}))
+    env.pop('MAKEFLAGS', None)
+    def config(**changes):
+        return subprocess.run(['make', 'config'], cwd=ROOT, env={**env, **changes},
+                              text=True, capture_output=True)
+    result = config()
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ['config']
+    assert 'Voice-to-VRMA: disabled' in result.stdout
+    assert 'Video-to-VRMA: disabled' in result.stdout
+    assert 'never-print-this-key' not in result.stdout + result.stderr
+    result = config(CONFIG_EXIT='1')
+    assert result.returncode != 0
+    assert 'Voice-to-VRMA:' not in result.stdout
+    assert 'never-print-this-key' not in result.stdout + result.stderr
+    result = config(CONFIG_JSON='{}')
+    assert result.returncode != 0
+    assert 'Video-to-VRMA:' not in result.stdout

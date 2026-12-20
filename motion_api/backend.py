@@ -8,6 +8,18 @@ from .protocol import MODELS
 from .transport import MAX_CONTROL_RESPONSE, close_response, read_limited
 
 
+async def send_request(backend, method, path, *, label='Backend', **kwargs):
+    if not backend.url:
+        raise HTTPException(503, f'{label} disabled')
+    req = backend.client.build_request(method, backend.url + path, headers=backend.headers, **kwargs)
+    try:
+        return await backend.client.send(req, stream=True)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, f'{label} timeout') from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'{label} unavailable') from exc
+
+
 class Backend:
     def __init__(self, env, default, token, client, *, url=None, settings=None):
         get = os.getenv if settings is None else settings.get
@@ -45,17 +57,7 @@ class Backend:
             return {"status": "unavailable", "models": []}
 
     async def post(self, path, **kwargs):
-        if not self.url:
-            raise HTTPException(503, "Backend disabled")
-        req = self.client.build_request(
-            "POST", self.url + path, headers=self.headers, **kwargs
-        )
-        try:
-            r = await self.client.send(req, stream=True)
-        except httpx.TimeoutException as exc:
-            raise HTTPException(504, "Backend timeout") from exc
-        except httpx.HTTPError as exc:
-            raise HTTPException(503, "Backend unavailable") from exc
+        r = await send_request(self, "POST", path, **kwargs)
         if not r.is_success:
             await close_response(r)
             if r.status_code in (400, 409, 413, 415, 422, 429, 503, 504):

@@ -3,7 +3,10 @@ import json
 import math
 import os
 import sys
-from urllib.parse import urlsplit
+if __package__:
+    from .env_values import TRUE_VALUES, FALSE_VALUES, validate_http_url
+else:  # Also executed directly by Makefile.
+    from env_values import TRUE_VALUES, FALSE_VALUES, validate_http_url
 
 
 def read_voice_env(env=None):
@@ -16,9 +19,9 @@ def read_voice_env(env=None):
 
     def boolean(key, default):
         v = value(key, '1' if default else '0').lower()
-        if v in ('1', 'true', 'yes', 'on'):
+        if v in TRUE_VALUES:
             return True
-        if v in ('0', 'false', 'no', 'off'):
+        if v in FALSE_VALUES:
             return False
         raise ValueError(f'{key}: expected a boolean')
 
@@ -38,11 +41,7 @@ def read_voice_env(env=None):
         url_key = prefix + '_BASE_URL'
         url = value(url_key)
         try:
-            p = urlsplit(url)
-            if (p.scheme not in ('http', 'https') or not p.hostname or p.username is not None
-                or p.query or p.fragment or any(c.isspace() for c in url) or '\\' in url
-                or p.port == 0):
-                raise ValueError
+            validate_http_url(url)
         except ValueError:
             raise ValueError(f'{url_key}: expected an HTTP(S) base URL') from None
         return dict(base_url=url.rstrip('/'), api_key=env.get(prefix + '_API_KEY') or '',

@@ -105,3 +105,45 @@ test('reconnect drops old events, rejects old session and does not use v1 fallba
     assert.equal(f.ws().sent.filter(e=>e.type==='behavior_state').length,0);assert.equal(s.supportsBehavior(),false);
   }finally{f.cleanup();}
 });
+
+
+test('repeated off mode is idempotent but real changes invalidate work',()=>{
+  const {behavior:b}=fixture();
+  b.setMode('off');const revision=b.revision;
+  for(let i=0;i<20;i++)b.setMode('off');
+  assert.equal(b.revision,revision);
+  b.setMode('autonomous','walk');assert.equal(b.revision,revision+1);
+  b.setMode('autonomous','walk');assert.equal(b.revision,revision+2);
+});
+
+test('disconnected ticks do not recreate wire state or sample during retry',()=>{
+  const f=wireFixture(),s=f.session;
+  try{
+    const sent=s.sent,events=s.events;let samples=0;
+    const sample=s.sample;s.sample=(...args)=>{samples++;return sample(...args);};
+    f.authorized(false);for(let i=0;i<20;i++)f.tick();
+    assert.equal(s.sent,sent);assert.equal(s.events,events);assert.equal(samples,0);
+    f.authorized(true);f.tick();f.ready();f.tick();f.ack();
+    f.ws().onclose();const before=samples;
+    for(let i=0;i<20;i++)f.tick();
+    assert.equal(samples,before);assert.equal(s.socket,null);
+    f.tick(1100);assert.equal(samples,before+1);f.ready('s2');f.tick();f.ack('s2');
+    assert.equal(s.sessionId(),'s2');
+  }finally{f.cleanup();}
+});
+
+
+test('missing avatar does not repeatedly reset an already closed pose session',()=>{
+  const f=wireFixture(),s=f.session;
+  try{
+    const sample=s.sample;
+    s.sample=()=>null;
+    const sent=s.sent,events=s.events;
+    for(let i=0;i<20;i++)f.tick();
+    assert.equal(s.socket,null);assert.equal(s.sent,sent);assert.equal(s.events,events);
+    s.sample=sample;f.tick();f.ready();f.tick();f.ack();
+    assert.equal(s.sessionId(),'s1');
+    s.sample=()=>null;f.tick();assert.equal(s.socket,null);assert.equal(f.disconnected(),1);
+    const closed=s.sent;f.tick();assert.equal(s.sent,closed);
+  }finally{f.cleanup();}
+});

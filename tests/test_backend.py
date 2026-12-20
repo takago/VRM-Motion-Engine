@@ -31,3 +31,19 @@ def test_health_response_size(monkeypatch):
             assert await backend.probe() == {'status':'unavailable', 'models':[]}
     monkeypatch.delenv('GEN_TEST_URL', raising=False)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure,code,detail', [(httpx.ReadTimeout,504,'timeout'),(httpx.ConnectError,503,'unavailable')])
+def test_shared_request_failure_mapping(failure,code,detail):
+    from motion_api.capture import CaptureBackend
+    async def run():
+        def handler(req):
+            assert req.headers['authorization']=='Bearer key'
+            raise failure('private upstream error')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            backend=Backend('URL','http://backend','KEY',client,settings={'KEY':'key'})
+            for call,label in [(backend.post('/motion'),'Backend'),(CaptureBackend(backend).request('GET','/health'),'Capture backend')]:
+                with pytest.raises(HTTPException) as exc:
+                    await call
+                assert exc.value.status_code==code and exc.value.detail==f'{label} {detail}'
+    asyncio.run(run())

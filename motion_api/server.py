@@ -90,8 +90,9 @@ async def lifespan(app):
         app.state.store = MotionStore(
             LIMIT, os.getenv("MOTION_PUBLIC_BASE_URL") or "http://127.0.0.1:28003"
         )
+        capture_url = read_video_env(config)
         app.state.capture = CaptureBackend(Backend(
-            "VIDEO_TO_VRMA_URL", "", "CAPTURE_API_KEY", client, url=read_video_env(config), settings={**config, "CAPTURE_API_KEY": config["CAPTURE_API_KEY"] or (key if read_video_env(config)==DEFAULT_URL else "")}
+            "VIDEO_TO_VRMA_URL", "", "CAPTURE_API_KEY", client, url=capture_url, settings={**config, "CAPTURE_API_KEY": config["CAPTURE_API_KEY"] or (key if capture_url==DEFAULT_URL else "")}
         ))
         # Separate optional backend so existing generation/recognition contracts stay intact.
         server = build_server(app.state.store, health, generate, recognize, Generate,
@@ -274,8 +275,8 @@ async def generate(body: Generate):
     )
     initial = resolve(getattr(app.state,"poses",None), body.initialPose, body.session_id)
     target = resolve(None, body.targetPose, None)
-    if initial is not None: payload["initialPose"] = ardy_pose(initial)
-    if target is not None: payload["targetPose"] = ardy_pose(target)
+    if initial is not None: payload["initialPose"] = ardy_pose(initial, validated=True)
+    if target is not None: payload["targetPose"] = ardy_pose(target, validated=True)
     r = await app.state.backends[GEN].post("/v1/motions", json=payload)
     return await relay(r, body.stream, True, body.response_format == "vrma")
 
@@ -357,7 +358,8 @@ async def realtime(
 ):
     backend = app.state.backends[REC]
     await ws.accept()
-    try:output_language=language(output_language or current()["OUTPUT_LANGUAGE"],output=True)
+    c=current()
+    try:output_language=language(output_language or c["OUTPUT_LANGUAGE"],output=True)
     except HTTPException:
         await ws.close(1008);return
     if not backend.url or model not in MODELS:
@@ -366,7 +368,7 @@ async def realtime(
         )
         await ws.close(1008)
         return
-    c=current();window=float(c["RECOGNITION_WINDOW"]) if window is None else window;hop=float(c["RECOGNITION_HOP"]) if hop is None else hop
+    window=float(c["RECOGNITION_WINDOW"]) if window is None else window;hop=float(c["RECOGNITION_HOP"]) if hop is None else hop
     params = urlencode(
         dict(window=window, hop=hop, policy=policy, detailed=MODELS[model] == "m2dt")
     )

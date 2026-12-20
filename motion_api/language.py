@@ -27,8 +27,7 @@ class LanguageService:
                 async with self.slots:
                     if key in self.cache:return self.cache[key]
                     async with client(config,'LLM') as c:
-                        async with c.stream('POST',config['LLM_BASE_URL'].rstrip('/')+'/chat/completions',json=body) as r:
-                            r.raise_for_status();data=json.loads(await read_limited(r,1024**2))
+                        data = await chat_completion(c, config, body)
                     result=data['choices'][0]['message']['content'].strip()
                     if not result or len(result)>16000:raise ValueError()
                     self.cache[key]=result
@@ -44,6 +43,12 @@ class LanguageService:
             try:result.update(text=await self.translate(original,'en',target,'caption'),language=target)
             except HTTPException:result['translation_error']=True
         return result
+
+async def chat_completion(c, config, body):
+    async with c.stream('POST', config['LLM_BASE_URL'].rstrip('/') + '/chat/completions', json=body) as r:
+        r.raise_for_status()
+        return json.loads(await read_limited(r, 1024**2))
+
 
 def client(config,service):
     key=config[service+'_API_KEY']

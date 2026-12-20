@@ -1,123 +1,112 @@
 # VRM-Motion-Engine
 
-**Formerly known as VRM-Motion-API.**
+[日本語](README.md) · [MotionAI](https://github.com/takago/MotionAI) · [Releases](https://github.com/takago/VRM-Motion-Engine/releases)
 
-The project has been renamed to VRM-Motion-Engine to reflect its expanded capabilities, including endless motion generation, motion recognition, and real-time motion capture. Existing API compatibility is maintained.
+**An open-source engine for generating, recognizing and controlling 3D character motion.**
 
-**An open-source motion engine bringing expressive body movements to VRM avatars.**
+Share the current pose of a VRM avatar, generate motions from text or spoken commands, and capture motion from video. Generate new motions during playback to keep a character moving continuously. The engine serves as a common backend for AI characters such as [FusionVRM](https://github.com/takago/FusionVRM), games and XR applications.
 
-VRM-Motion-Engine is the motion engine powering [FusionVRM](https://github.com/takago/FusionVRM), an autonomous AI character system.
+## Features
 
-It enables endless motion generation, keeping avatars moving by continuously generating new animations. It also supports text-to-motion, voice-to-motion, real-time video motion capture, and motion-to-text.
+- Generate VRMA from text and spoken commands.
+- Recognize motion from VRMA files or live skeletal data.
+- Pose-conditioned generation and continuous playback.
+- LLM-driven autonomous planning, prefetch and standing recovery (experimental).
+- Real-time motion capture from cameras and network video.
+- REST API, SSE, WebSocket, MCP, unified settings and multilingual processing.
 
-Designed as a general-purpose motion engine, it can be integrated into games, Unity, web applications, and AI agents beyond FusionVRM.
+## Architecture
 
-With REST API, MCP, real-time streaming, and Docker support, you can quickly get started and explore its capabilities using the included VRM Motion Engine WebConsole.
+```mermaid
+flowchart TD
+    C["FusionVRM / MotionAI-DotNet / WebConsole"] <-->|"REST / SSE / WebSocket / MCP"| E["VRM-Motion-Engine"]
+    E <--> T["text-to-vrma"]
+    E <--> R["vrma-to-text"]
+    E <--> V["video-to-vrma"]
+    E --- A["voice-to-vrma (library)"]
+    E <--> L["LLM / ASR APIs"]
+    A <--> L
+    S["SRT video"] --> V
+```
 
-[日本語](README.md) · [Releases](https://github.com/takago/VRM-Motion-Engine/releases)
-
-| Task | Backend |
+| Backend | Role |
 |---|---|
-| Text → VRMA | [text-to-vrma](https://github.com/takago/text-to-vrma) |
-| Spoken command → VRMA | [voice-to-vrma](https://github.com/takago/voice-to-vrma) |
-| Video → VRMA | [video-to-vrma](https://github.com/takago/video-to-vrma) |
-| VRMA → text | [vrma-to-text](https://github.com/takago/vrma-to-text) |
-
-## Endless Motion Generation
-
-Keep VRM avatars moving indefinitely by continuously generating new motions while playing the current animation.
-
-Unlike looping prerecorded animations, VRM-Motion-Engine enables an ongoing sequence of newly generated motions, making it suitable for autonomous AI characters, interactive avatars, and games.
-
-Try this feature directly in the included VRM Motion Engine WebConsole using its automatic continuous generation mode.
+| [text-to-vrma](https://github.com/takago/text-to-vrma) | Text-to-motion generation |
+| [vrma-to-text](https://github.com/takago/vrma-to-text) | Motion recognition from VRMA and poses |
+| [voice-to-vrma](https://github.com/takago/voice-to-vrma) | Speech recognition and command interpretation (in-process library) |
+| [video-to-vrma](https://github.com/takago/video-to-vrma) | Video motion capture |
 
 ## Quick start
 
-Requirements: Linux x86_64, Git, Make, OpenSSL, Python 3, Docker Engine and Docker Compose v2.30+. Generation and capture require an NVIDIA GPU, compatible driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Recognition supports CPU execution.
+Requires Linux x86_64, Git, Make, OpenSSL, Python 3, Docker Engine and Docker Compose v2.30+. Generation and capture require an NVIDIA GPU, a compatible driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Recognition also supports CPU execution.
 
 ```bash
 git clone --recurse-submodules https://github.com/takago/VRM-Motion-Engine.git
 cd VRM-Motion-Engine
 make init
-```
-
-`make init` creates `.env` with a generated API key and creates the model directory. No configuration edits are needed for the default GPU 0 setup, including capture.
-
-```bash
 make config
-make up-all
+make up
 ```
 
-Generation and capture use GPU 0 by default; recognition uses the CPU. The first run builds images and downloads models. If GPU memory is limited, start only the services you need.
+Generation uses GPU 0 and recognition uses the CPU by default. The first run builds images and obtains models. `make init` never overwrites an existing `.env`.
 
-| Start | Command |
+| Purpose | Command |
 |---|---|
-| API and bundled animation demo (no GPU) | `make up-api` |
-| Text generation | `make up-generation` |
-| Recognition (CPU) | `make up-recognition` |
-| Motion capture | `make up-capture` |
-| Generation and recognition (capture too if VIDEO_ENABLED=1) | `make up` |
+| Bundled animation and API only (no GPU) | `make up-api` |
+| Generation and recognition | `make up` |
 | Generation, recognition and capture | `make up-all` |
-| All three, recognition on GPU | `make up-all GPU=1` |
+| All three, with GPU recognition | `make up-all GPU=1` |
 
-Set `VIDEO_ENABLED=1` or `0` in `.env` to enable or disable capture for `make up`. The explicit `make up-all` and `make up-capture` targets enable video and start the local capture service. Run `make down` before reducing the set of running services. See [setup](docs/setup.md) for GPU selection and external servers (Japanese).
+See the [setup and operations guide](docs/setup.md) for device assignment and individual services.
 
-## Try VRM Motion Engine WebConsole
+## Try the WebConsole
 
-Open **[http://127.0.0.1:28003/](http://127.0.0.1:28003/)**. The bundled Milo avatar and waving animation can be played without an API key. For AI features, retrieve your key and enter it in the API connection dialog:
+Open [http://127.0.0.1:28003/](http://127.0.0.1:28003/). The bundled Milo avatar and sample VRMA play without authentication. For AI features, enter the motion API key from `.env` in the API connection dialog. Keep the key private.
 
 ```bash
 sed -n 's/^MOTION_API_KEY=//p' .env
 ```
 
-Generate: enter `Wave your right hand.` and generate/play. Recognize: select M2T and analyze the current VRMA. Capture: open the Capture tab, select Camera, start and grant camera access. Stop, load the recorded VRMA into the player, and save or analyze it.
+- Enter `Wave your right hand.` and generate/play a motion.
+- Use the automatic continuous mode to prefetch new motions.
+- Enable continuous pose recognition to describe the current movement.
+- Configure an LLM to try policy-driven behavior and standing recovery.
 
-For a remote server, run `ssh -N -L 28003:127.0.0.1:28003 user@server` on your local computer and open the same URL. Browser camera and microphone access require localhost or HTTPS.
+![WebConsole example (screenshot from before the UI rename)](docs/motion-studio.png)
 
-![VRM Motion Engine WebConsole (generation and recognition view)](docs/motion-studio.png)
+Voice commands require ASR and LLM configuration; video requires the capture service. Browser microphone and camera access require HTTPS or localhost. See [WebConsole](docs/studio.md), [voice](docs/voice.md) and [capture](CAPTURE.md).
 
-*Screenshot shows the previous UI name.*
-
-## Optional: spoken commands
-
-Set your OpenAI-compatible ASR and LLM endpoints in `.env`. Replace the example values with actual endpoints, keys and model names.
-
-```dotenv
-VOICE_ENABLED=1
-ASR_BASE_URL=https://asr.example.org/v1
-ASR_API_KEY=your-asr-key
-ASR_MODEL=whisper
-LLM_BASE_URL=https://llm.example.org/v1
-LLM_API_KEY=your-llm-key
-LLM_MODEL=gemma4
-```
+## Updates and operations
 
 ```bash
-make config
-make up-generation
+make status
+make update
+make up
 ```
 
-Turn the microphone on once in VRM Motion Engine WebConsole and issue successive spoken commands with automatic Silero VAD endpoint detection, or upload an audio file. Spoken commands require the generation backend.
+`make update` fast-forwards the current branch and fetches pinned submodules. Redeploy with your original start command (for example `make up-all GPU=1`). Read the [upgrade guide](docs/setup.md#既存環境の更新) to preserve the project name, settings and models. Use `make help` to list operations.
 
-## API and maintenance
+## Clients and APIs
 
-- REST: `/v1/motions/generations`, `/v1/motions/descriptions`, `/v1/motions/voice`, `/v1/motions/captures` (project-specific extensions).
-- MCP: `/mcp` (Streamable HTTP). Both use `Authorization: Bearer <MOTION_API_KEY>`.
-- `make status`, `make logs`, `make down` (keeps models), `make update` (updates Git and submodules).
-- Partial updates preserve running sibling services: `make up-api` updates only the API; `make up-generation` / `make up-recognition` update only the selected backend (starting the API too if it is not running). `make up-capture` updates the API and capture to enable video. API-only updates preserve an already enabled and running local capture deployment; explicitly use `VIDEO_ENABLED=0 make up-api` to disable it (also change any managed override). Use `make up-all GPU=1` to start the full GPU deployment.
-- Make uses the physical checkout as the Compose project directory, including when accessed through a symlink. Keep a custom existing project name by setting `COMPOSE_PROJECT_NAME` in `.env` (check `docker compose ls` first).
-- For an existing installation, preserve `.env`, run `make update`, set any new configuration and rerun the desired start command.
+As the common server for [MotionAI](https://github.com/takago/MotionAI), the engine supports [FusionVRM](https://github.com/takago/FusionVRM) and [MotionAI-DotNet](https://github.com/takago/MotionAI-DotNet). Autonomous behavior requires behavior-v2-capable clients (FusionVRM v0.48.0 and MotionAI-DotNet v0.5.0 are the reference client versions). Pose streaming uses Pose Stream v1.
+
+REST and MCP use the same motion Bearer key. `/v1/motions/*` is a project-specific API. See the [API guide](docs/api.md) for examples.
 
 ## Documentation
 
-Detailed guides are currently in Japanese: [Setup and troubleshooting](docs/setup.md), [VRM Motion Engine WebConsole](docs/studio.md), [Capture](CAPTURE.md), [Voice](docs/voice.md), [REST API and MCP](docs/api.md), [Development](docs/development.md).
+Most operational guides are in Japanese; the pose and behavior specifications are in English.
 
-Third-party models and dependencies retain their own licenses. The default capture model is InstantHMR `medium-commercial`. See the backend repositories and the [WebUI NOTICE](motion_api/ui/NOTICE.txt).
+| Guide | Contents |
+|---|---|
+| [Setup and operations](docs/setup.md) | Start, update, GPUs, external services and troubleshooting |
+| [Unified settings](docs/configuration.md) | Admin UI, LLM/ASR, languages and applying settings |
+| [WebConsole](docs/studio.md) | Browser controls, continuous generation and behavior |
+| [Voice commands](docs/voice.md) / [Capture](CAPTURE.md) | Input, connections and APIs |
+| [REST, SSE, WebSocket and MCP](docs/api.md) | API reference and examples |
+| [Pose Stream v1](docs/pose-stream-v1.md) / [Behavior v2](docs/behavior-v2.md) | Pose and behavior protocol specifications |
+| [Development](docs/development.md) | Architecture, builds and tests |
+| [Changelog](CHANGELOG.md) / [Migration](docs/migration.md) | Releases and upgrading older deployments |
 
-## v0.11.0: shared pose sessions (development)
+## License and credits
 
-Clients can publish actual avatar poses over `WS /v1/motions/poses/realtime`. Generation and capture can reference the latest live pose with `session_id`; explicit `initialPose` takes precedence. Optional continuous captioning uses pose history directly without serializing VRMA files. See [protocol v1](docs/pose-stream-v1.md). Existing file APIs remain available.
-
-## v0.12.0 — managed settings and multilingual motion
-
-The new Settings link in VRM Motion Engine WebConsole manages shared LLM/ASR, languages, backend connections, and motion defaults. Set a separate `MOTION_ADMIN_KEY` (never reuse the motion key). Settings are stored in a private persistent volume; read responses never return API keys. Use HTTPS or localhost. Set `OUTPUT_LANGUAGE=ja` or another supported language, and configure an OpenAI-compatible LLM. Request language overrides take precedence. The Engine translates model-facing prompts and user-facing captions; standalone model APIs remain compatible. Model startup settings are exported via host-side `make apply-settings` and applied on the next normal Compose deployment, without exposing the Docker socket. See the Japanese README for setup details.
+The engine is [MIT-licensed](LICENSE). Backends, model weights and assets have their own terms. Generation uses [ARDY](https://github.com/nv-tlabs/ardy), recognition uses [MG-MotionLLM](https://github.com/BizhuWu/MG-MotionLLM), and capture uses technologies including [InstantHMR](https://github.com/Naturalpad-studio/InstantHMR). The default capture model is `medium-commercial`. See the respective backends and the [WebConsole NOTICE](motion_api/ui/NOTICE.txt).

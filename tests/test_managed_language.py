@@ -98,3 +98,28 @@ def test_real_gateway_multilingual_routes(monkeypatch,tmp_path):
         for b in app.state.backends.values():b.client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
         assert c.post('/v1/motions/generations',json={'input':'右手を振る','language':'ja'}).content==b'glTF'
         r=c.post('/v1/motions/descriptions',files={'file':('clip.vrma',b'glTF')},data={'output_language':'ja'});assert r.json()['text']=='右手を振っている'
+
+
+@pytest.mark.parametrize('url', ['ftp://host','https://user@host','https://host:0','https://host:99999','https://host/path?x=1','https://host/#fragment','https://host/a b','https://host/a\\b'])
+def test_common_url_validation_keeps_service_specific_errors(tmp_path,url):
+    from motion_api.voice_env import read_voice_env
+    from motion_api.video_env import read_video_env
+    from motion_api.settings import validate
+    values=configured(tmp_path).values()
+    with pytest.raises(ValueError):validate({**values,'LLM_BASE_URL':url})
+    with pytest.raises(ValueError,match='LLM_BASE_URL'):
+        read_voice_env({**values,'VOICE_ENABLED':'1','LLM_BASE_URL':url})
+    with pytest.raises(ValueError,match='VIDEO_TO_VRMA_URL'):
+        read_video_env({'VIDEO_ENABLED':'1','VIDEO_TO_VRMA_URL':url})
+
+
+def test_host_voice_check_without_backend_dependency():
+    import subprocess,sys
+    from pathlib import Path
+    script=Path(__file__).resolve().parents[1]/'motion_api/voice_env.py'
+    env={'VOICE_ENABLED':'yes','ASR_BASE_URL':'https://asr.test/v1/',
+         'LLM_BASE_URL':'https://llm.test/v1','ASR_API_KEY':'secret-for-test'}
+    for url,code in [('https://llm.test/v1',0),('https://user:secret@llm.test',1)]:
+        proc=subprocess.run([sys.executable,str(script)],input=json.dumps({'services':{'motion-api':{'environment':{**env,'LLM_BASE_URL':url}}}}),capture_output=True,text=True)
+        assert proc.returncode==code
+        assert 'secret' not in proc.stdout+proc.stderr

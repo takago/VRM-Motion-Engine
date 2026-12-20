@@ -1,7 +1,7 @@
 """Administrator-owned runtime settings; no client-supplied service credentials."""
 import os, json, tempfile, hmac, threading, re
 from pathlib import Path
-from urllib.parse import urlsplit
+from .env_values import TRUE_VALUES, FALSE_VALUES, validate_http_url
 from fastapi import APIRouter, HTTPException, Request
 from .voice_env import read_voice_env
 
@@ -39,8 +39,7 @@ def validate(values):
             raise ValueError('Invalid setting')
         if k in SECRETS and any(ord(c)>126 for c in v):raise ValueError('API keys must be printable ASCII')
         if k.endswith('_URL') and v:
-            p=urlsplit(v)
-            if p.scheme not in ('http','https') or not p.hostname or p.username is not None or p.query or p.fragment or any(c.isspace() for c in v) or '\\' in v or p.port==0: raise ValueError('Invalid URL')
+            validate_http_url(v)
     language(values['LANGUAGE']); language(values['OUTPUT_LANGUAGE'],output=True); language(values['ASR_LANGUAGE'])
     def num(k,lo,hi,cast=float,empty=False):
         if empty and values[k]=='':return
@@ -77,11 +76,15 @@ class Settings:
         self.defaults={k:str(env.get(k,v)) for k,v in DEFAULTS.items()}
         # Accept legacy Compose boolean spelling on migration.
         for k in ('VOICE_ENABLED','VIDEO_ENABLED','LLM_COMMAND_ONLY','LLM_JSON_MODE','CAPTURE_ROOT_MOTION'):
-            self.defaults[k]={'true':'1','yes':'1','on':'1','false':'0','no':'0','off':'0'}.get(self.defaults[k].lower(),self.defaults[k])
+            value = self.defaults[k].lower()
+            if value in TRUE_VALUES: self.defaults[k] = '1'
+            elif value in FALSE_VALUES: self.defaults[k] = '0'
         self.overrides={}
-        if self.path.exists():
-            self.overrides=json.loads(self.path.read_text());validate({**self.defaults,**self.overrides})
+        exists = self.path.exists()
+        if exists:
+            self.overrides=json.loads(self.path.read_text())
         self.startup=self.values()
+        if exists:validate(self.startup)
         if self.admin and self.admin==env.get("MOTION_API_KEY","").strip():raise RuntimeError("MOTION_ADMIN_KEY must differ from MOTION_API_KEY")
         self.revision=os.urandom(8).hex()
     def values(self):return {**self.defaults,**self.overrides}
@@ -116,11 +119,12 @@ class Settings:
                 if url in changes and changes[url]!=old[url] and secret not in changes and old[secret]:
                     raise HTTPException(422,"Changing a service URL requires explicitly setting or clearing its API key")
             merged={**self.overrides,**changes}
-            try:validate({**self.defaults,**merged})
+            values={**old,**changes}
+            try:validate(values)
             except (ValueError,TypeError,OverflowError):raise HTTPException(422,'Invalid settings') from None
             if merged.get("CAPTURE_API_KEY")=="" and "CAPTURE_API_KEY" in merged:
                 from .video_env import read_video_env, DEFAULT_URL
-                if read_video_env({**self.defaults,**merged})==DEFAULT_URL:raise HTTPException(422,"Local capture requires a nonempty key")
+                if read_video_env(values)==DEFAULT_URL:raise HTTPException(422,"Local capture requires a nonempty key")
             self.path.parent.mkdir(parents=True,exist_ok=True)
             fd,name=tempfile.mkstemp(prefix='.settings-',dir=self.path.parent)
             try:

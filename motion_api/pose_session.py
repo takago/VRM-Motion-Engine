@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from .pose import frame, BONES
 from .capture import websocket_auth_mode
 from .protocol import REC, MODELS
-from .transport import close_response, read_limited
+from .transport import read_and_close
 from .behavior import Behavior, VERIFY_WINDOW
 
 progress=logging.getLogger("uvicorn.error")
@@ -86,6 +86,9 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
                 span_needed = min(window, VERIFY_WINDOW)
                 if not s.frames or s.frames[-1]['time']-span_needed < behavior.verification_since-.001:
                     continue
+            # Check the sample clock before constructing the interpolated window.
+            if s.frames and s.frames[-1]['time']-last<hop-.001 and checkpoint==last_checkpoint:
+                continue
             item=s.window(span_needed)
             if item is None:
                 now=time.monotonic()
@@ -94,7 +97,6 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
                     span=s.frames[-1]['time']-s.frames[0]['time'] if s.frames else 0.
                     progress.info('Pose recognition collecting session=%s frames=%d span=%.2fs required=%.2fs',s.id[:8],len(s.frames),span,window)
                 continue
-            if item[0]-last<hop-.001 and checkpoint==last_checkpoint:continue
             end,positions=item;last=end;epoch=s.epoch;last_checkpoint=checkpoint
             rev=behavior.revision if behavior else None
             seq_end=s.frames[-1]['seq']
@@ -106,18 +108,12 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
                 started=time.monotonic()
                 async with asyncio.timeout(30):
                     response=await backend.post('/v1/motions/describe-poses',json={'positions':positions,'detailed':MODELS[model]=='m2dt'})
-                    try: result=json.loads(await read_limited(response,2*1024**2))
-                    finally: await close_response(response)
+                    result=json.loads(await read_and_close(response,2*1024**2))
                 if s.epoch!=epoch:continue
                 text=result['text']
                 if not isinstance(text,str):raise ValueError('Invalid recognition response')
-                if behavior is not None:
-                    if rev==behavior.revision and text.strip():
-                        behavior.caption=(end,end-span_needed,text)
-                        behavior.caption_revision=rev;behavior.caption_seq=(seq_start,seq_end);behavior.caption_id+=1
-                        behavior.metrics['recognition_seconds']=round(time.monotonic()-started,3)
-                    else:
-                        progress.info('Pose recognition not adopted session=%s captured_revision=%s current_revision=%s',s.id[:8],rev,behavior.revision)
+                if behavior is not None and not behavior.accept_caption(rev, end, end-span_needed, text, seq_start, seq_end, time.monotonic()-started):
+                    progress.info('Pose recognition not adopted session=%s captured_revision=%s current_revision=%s',s.id[:8],rev,behavior.revision)
                 if behavior is not None and behavior.mode!='off':
                     progress.info('Pose recognition completed session=%s elapsed=%.3fs',s.id[:8],time.monotonic()-started)
                 event={'type':'caption','start':end-span_needed,'end':end,'text':text,'model':model,'revision':rev,'pose_epoch':epoch,'start_seq':seq_start,'end_seq':seq_end}
@@ -152,7 +148,7 @@ async def pose_socket(ws:WebSocket):
         enabled=recognize and hello.get('behavior_version')==2
         await ws.send_json({'type':'ready','version':1,'session_id':s.id,'bones':BONES,'features':['behavior-v2'] if enabled else []})
         if enabled:
-            behavior=Behavior(ws,s,window)
+            behavior=Behavior(ws,s)
             behavior_task=asyncio.create_task(behavior.tick())
         if recognize:
             worker=asyncio.create_task(recognize_loop(ws,s,ws.app.state.backends[REC],window,hop,model,output_language,behavior))

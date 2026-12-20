@@ -44,6 +44,13 @@ async def close_response(response):
         await response.aclose()
 
 
+async def read_and_close(response, limit=MAX_RESPONSE):
+    try:
+        return await read_limited(response, limit)
+    finally:
+        await close_response(response)
+
+
 class UpstreamStream(StreamingResponse):
     def __init__(self, upstream, content, **kwargs):
         super().__init__(content, **kwargs)

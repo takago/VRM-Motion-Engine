@@ -22,7 +22,7 @@ function behaviorBlocked(){
 function onBehaviorStatus(e){
   if(behavior.mode==='off'){if(e.type==='recognition_error')$('poseStatus').textContent='認識：'+e.detail;return;}
   if(e.revision!=null&&e.revision!==behavior.revision)return;
-  const labels={busy:'他の動作の終了待ち',pose:'新しい姿勢データ待ち',recognition:'動作認識待ち',stale_recognition:'認識結果が古いため再認識待ち',planning:'Motion LLMで行動を計画中',generation:'モーション生成中',waiting:'待機中',playback:'再生中',prefetch_planning:'次の行動を計画中',prefetch_generation:'次のモーションを生成中',prefetched:'先読み完了',reconditioning:'実際の姿勢から再生成中',recovering:'完了イベント待ち'};
+  const labels={busy:'他の動作の終了待ち',pose:'新しい姿勢データ待ち',recognition:'動作認識待ち',stale_recognition:'認識結果が古いため再認識待ち',planning:'Motion LLMで行動を計画中',generation:'モーション生成中',waiting:'待機中',playback:'再生中',prefetch_planning:'次の行動を計画中',prefetch_generation:'次のモーションを生成中',prefetched:'先読み完了',reconditioning:'実際の姿勢から再生成中'};
   if(e.type==='recognition_error')$('behaviorStatus').textContent='動作認識エラー：'+e.detail;
   else if(e.type==='behavior_error')$('behaviorStatus').textContent=(labels[e.stage]||e.stage)+'：'+e.detail;
   else {

@@ -8,7 +8,7 @@ OpenAI互換のモデル一覧とBearer認証を採用しています．`/v1/mot
 
 以下のcurl例はリポジトリ直下で同じシェルを使い，最初に `BASE` と `KEY` を設定してから実行します．
 
-`GET /livez` はAPIプロセスの生存確認用です．WebUIの画面と同梱素材も認証なしで取得できます．ヘルスチェック，モデル一覧，生成・認識APIにはBearer認証が必要です．以下は初期設定の例です．
+`GET /livez` はAPIプロセスの生存確認用です．WebConsoleの画面と同梱素材も認証なしで取得できます．ヘルスチェック，モデル一覧，生成・認識APIにはBearer認証が必要です．以下は初期設定の例です．
 
 ```bash
 BASE=http://127.0.0.1:28003
@@ -57,7 +57,7 @@ curl -fsSN -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 
 生成元のNDJSONを1行ずつSSEに変換します．`meta`，`chunk`，`final` の順で，最後は `data: [DONE]` です．途中のchunkは関節トラックです．完成時の `vrma_base64` をデコードしてVRMAに戻せます．JSON指定時は `spec` が届きます．
 
-### VRMAから英文を生成
+### VRMAから動作説明を生成
 
 ```bash
 curl -fsS -H "Authorization: Bearer $KEY" -F file=@wave.vrma \
@@ -80,6 +80,10 @@ docker compose --profile recognition exec -e VRMA_TO_TEXT_API_KEY="$KEY" vrma-to
 
 クライアントはAuthorizationヘッダーで認証します．Origin付きのブラウザー接続は拒否します．ready受信後に1メッセージにつき独立したVRMAをバイナリで1本送ります（各10秒，16 MiB以内）．境界姿勢と腰の座標系をそろえてください．生成側の途中のchunkをそのまま送ることはできません．終了時は `{"type":"end"}` をテキストで送信し，doneを待ちます．`policy=latest` は最新優先，`all` は全区間です．`model` はファイル認識と同じ名前をクエリに指定できます．
 
+### 現在姿勢からの連続認識と自律行動
+
+`WS /v1/motions/poses/realtime` はVRMAファイルを中間生成せず，22関節の姿勢履歴から認識します．`session_id` は姿勢条件付き生成・音声・キャプチャに利用でき，明示的な `initialPose` が優先されます．詳細は [Pose Stream v1](pose-stream-v1.md) と [Behavior v2](behavior-v2.md) を参照してください．
+
 ### ストリームの選び方
 
 ```mermaid
@@ -89,6 +93,8 @@ flowchart TD
     task -->|動作を認識| input{"入力は完成済み？"}
     gen -->|SSE| result["meta → chunk → final<br/>完成版はfinalから取得"]
     input -->|完成したファイル| file["POST /v1/motions/descriptions<br/>stream=true"]
+    input -->|現在姿勢| pose["WebSocket /v1/motions/poses/realtime"]
+    pose --> obs["認識結果と任意の行動制御"]
     input -->|順次届くVRMA| live["WebSocket<br/>/v1/motions/realtime"]
     file -->|SSE| captions["区間ごとの英文 → [DONE]"]
     live -->|双方向通信| updates["VRMAを送信しながら英文を受信<br/>endを送信 → doneを受信"]

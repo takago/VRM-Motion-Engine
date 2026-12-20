@@ -27,6 +27,7 @@ export class BehaviorSession {
   }
   setMode(mode,policy=''){
     if(!['off','recovery','autonomous'].includes(mode)||typeof policy!=='string'||policy.length>2000)throw Error('行動方針を確認してください');
+    if(mode==='off'&&this.mode==='off'&&this.policy===policy&&!this.active)return;
     this.reset();this.mode=mode;this.policy=policy;
   }
   async receive(event){

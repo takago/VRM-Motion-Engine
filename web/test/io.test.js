@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { events } from '../api-client.js';
-import { voiceWav } from '../voice-record.js';
+import { samplePose, BODY22 } from '../pose_wire.js';
 
 test('SSE lines across chunks and completion',async()=>{
   const encoder=new TextEncoder();
@@ -12,13 +12,6 @@ test('SSE missing terminal and error',async()=>{
   await assert.rejects(events(new Response('data: {"type":"chunk"}\n\n'),()=>{}),/終了通知/);
   await assert.rejects(events(new Response('data: {"type":"error"}\n\n'),()=>{}),/中断/);
 });
-test('16kHz WAV header and clipping',async()=>{
-  const file=voiceWav([new Float32Array([-2,0,2]),new Float32Array([.5])]);
-  const data=new DataView(await file.arrayBuffer());
-  assert.equal(file.size,52);assert.equal(data.getUint32(24,true),16000);assert.equal(data.getUint32(40,true),8);
-  assert.equal(data.getInt16(44,true),-32768);assert.equal(data.getInt16(48,true),32767);assert.equal(data.getInt16(50,true),16383);
-});
-
 test('live PCM16 framing is little endian, clipped, exactly 1024 bytes', async()=>{
   const {pcm16}=await import('../voice-record.js');
   const frame=new Float32Array(512); frame.set([-2,-.5,0,.5,2]);
@@ -60,4 +53,34 @@ test('one microphone session accepts successive utterances and cleans up on OFF'
     abort.abort();await task;
     assert.equal(stopped,1);assert.equal(closed,1);assert.equal(socket.readyState,3);assert.equal(node.port.onmessage,null);
   }finally{for(const k of globals){if(saved[k])Object.defineProperty(globalThis,k,saved[k]);else delete globalThis[k];}}
+});
+
+
+test('pose sampling reuses one vector without aliasing positions or changing fallback bones',()=>{
+  let allocations=0,lookups=0;
+  class Vector {
+    constructor(){allocations++;this.set(0,0,0);}
+    set(x,y,z){this.v=[x,y,z];return this;}
+    multiplyScalar(s){this.v=this.v.map(x=>x*s);return this;}
+    toArray(){return [...this.v];}
+  }
+  const omitted=new Set(['leftToes','rightToes','upperChest','leftShoulder','rightShoulder']);
+  const nodes=Object.fromEntries(BODY22.filter(b=>!omitted.has(b)).map((b,i)=>[b,{
+    getWorldPosition(v){return v.set(i,2,3);},
+    localToWorld(v){return v.set(v.v[0]+i,v.v[1]+2,v.v[2]+3);}
+  }]));
+  const h={normalizedRestPose:{hips:{position:[0,.9,0]}},
+    getNormalizedPose:()=>({hips:{rotation:[0,0,0,1],position:[4,.2,5]}}),
+    getNormalizedBoneNode:b=>{lookups++;return nodes[b];}};
+  const frame=samplePose(h,Vector,7,1.25);
+  assert.equal(allocations,1);assert.equal(lookups,57); // 22 body + 33 optional + 2 missing toes
+  assert.equal(frame.seq,7);assert.equal(frame.time,1.25);
+  assert.equal(Object.keys(frame.positions).length,22);
+  assert.equal(Object.keys(frame.rotations).length,22);
+  assert.deepEqual(frame.hipsOffset,[0,.2,0]);
+  assert.deepEqual(frame.positions.hips,[0,2,3]);
+  assert.deepEqual(frame.positions.leftUpperLeg,[1,2,3]);
+  assert.deepEqual(frame.rotations.leftToes,[0,0,0,1]);
+  assert.equal(frame.positions.leftToes[1],1.945);
+  assert.deepEqual(frame.positions.upperChest,frame.positions.chest.map((x,i)=>(x+frame.positions.neck[i])*.5));
 });

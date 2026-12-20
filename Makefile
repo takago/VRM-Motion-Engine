@@ -7,14 +7,12 @@ ALL = $(COMPOSE) --profile generation --profile recognition
 CAPTURE = VIDEO_ENABLED=1 $(COMPOSE) --profile capture
 EVERY = $(ALL) --profile capture
 ALL_CAPTURE = VIDEO_ENABLED=1 $(EVERY)
-.PHONY: init modules voice-module register-voice prepare-model-dir up up-api up-generation up-recognition down logs status test update config
+.PHONY: init modules voice-module prepare-model-dir up up-api up-generation up-recognition down logs status test update config
 init:
 	sh docker-init.sh
-register-voice:
-	sh tools/register-voice-submodule.sh
 voice-module:
 	@# A source ZIP cannot store a Git gitlink; fail with a useful migration hint.
-	@git ls-files --stage -- backends/voice-to-vrma | grep -q '^160000 ' || { echo "Missing voice-to-vrma gitlink: run make register-voice in a Git clone." >&2; exit 1; }
+	@git ls-files --stage -- backends/voice-to-vrma | grep -q '^160000 ' || { echo "Missing voice-to-vrma gitlink: use a Git clone of the current repository." >&2; exit 1; }
 	git submodule update --init --recursive -- backends/voice-to-vrma
 	@test -f backends/voice-to-vrma/pyproject.toml
 modules: voice-module
@@ -51,9 +49,9 @@ logs:
 status:
 	$(EVERY) ps
 config:
-	$(EVERY) config -q
-	$(EVERY) config --format json | python3 motion_api/voice_env.py
-	$(EVERY) config --format json | python3 motion_api/video_env.py
+	@set -eu; config=$$($(EVERY) config --format json); \
+	  printf '%s\n' "$$config" | python3 motion_api/voice_env.py; \
+	  printf '%s\n' "$$config" | python3 motion_api/video_env.py
 test:
 	$(COMPOSE) exec -T motion-api python -m motion_api.smoke
 update:
@@ -81,3 +79,17 @@ apply-settings:
 	  python3 -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1]))["services"],dict)' "$$tmp"; \
 	  mv "$$tmp" .motion-managed.compose.json; \
 	  echo 'Managed configuration saved; run your normal make up / make up-all (GPU=1 as applicable).'
+
+.PHONY: help
+help:
+	@printf '%s\n' \
+	  'Setup:      make init; make config' \
+	  'Start:      make up | make up-all | make up-api' \
+	  'Partial:    make up-generation | make up-recognition | make up-capture' \
+	  'GPU:        add GPU=1 to enable GPU recognition; select devices in .env' \
+	  'Operations: make status | make logs | make down' \
+	  'Update:     make update; rerun the original start command' \
+	  'Settings:   make apply-settings; redeploy as needed' \
+	  'Checks:     make test | make test-mcp (running services)' \
+	  'Development: make build-ui | make test-ui; python -m pytest -q' \
+	  'Guides:     README.md / README.en.md / docs/setup.md'
