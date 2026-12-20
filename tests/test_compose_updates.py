@@ -106,3 +106,8 @@ def test_symlink_uses_physical_project_directory(fake_compose, tmp_path):
     for call in calls:
         args = call['args']
         assert args[args.index('--project-directory') + 1] == str(ROOT)
+
+
+def test_default_project_name_is_independent_of_checkout():
+    import yaml
+    assert yaml.safe_load((ROOT/'compose.yaml').read_text())['name']=='vrm-motion-engine'

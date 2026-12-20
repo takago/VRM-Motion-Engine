@@ -25,12 +25,26 @@ async def generate(path,**kwargs):
     return httpx.Response(200,content=b'glTF test')
 
 
+def state(b,event):
+    b.state({**event,'state_seq':b.state_seq+1,'client_phase':'playing' if event.get('playing_id') else 'idle'})
+
+
+def finish(b,event):
+    frame=b.session.frames[-1]
+    b.ack({**event,'pose_seq':frame['seq'],'pose_time':frame['time']})
+
+
+def observe(b,caption,start_seq=None):
+    b.caption=caption;b.caption_revision=b.revision;b.caption_id+=1
+    b.caption_seq=(b.session.frames[-1]['seq'] if start_seq is None else start_seq,b.session.frames[-1]['seq'])
+
+
 def context():
     s=Session();s.add(sample(0,1));s.add(sample(1,1.05))
     backend=SimpleNamespace(post=AsyncMock(side_effect=generate))
     ws=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(backends={'generation':backend})),send_json=AsyncMock())
     b=behavior.Behavior(ws,s,4)
-    b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
+    state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
     return b,backend,ws
 
 
@@ -42,9 +56,9 @@ def test_motion_with_current_pose_and_completion(monkeypatch):
         await b.run(1,'standing still')
         payload=backend.post.call_args_list[0].kwargs['json'];assert payload['prompt']=='walk slowly' and 'initialPose' in payload
         event=next(c.args[0] for c in ws.send_json.call_args_list if c.args[0]['type']=='behavior_motion');assert event['type']=='behavior_motion' and event['revision']==1
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True})
         assert b.pending is not None
-        b.ack({'id':event['id'],'revision':1,'status':'finished'})
+        finish(b,{'id':event['id'],'revision':1,'status':'finished'})
         assert list(b.history)==['walk slowly'] and b.pending is None and b.next_at>time.monotonic()+3
         assert b.plan=='stop and look'
     asyncio.run(run())
@@ -54,11 +68,11 @@ def test_interrupt_and_wait(monkeypatch):
     async def run():
         b,backend,ws=context()
         async def interrupted(*_):
-            b.state({'mode':'off','policy':'','revision':2,'busy':True})
+            state(b,{'mode':'off','policy':'','revision':2,'busy':True})
             return behavior.decision({'action':'move','prompt':'wave'})
         monkeypatch.setattr(behavior,'plan',interrupted)
         await b.run(1,'standing');backend.post.assert_not_called();assert all(c.args[0]['type']!='behavior_motion' for c in ws.send_json.call_args_list)
-        b.state({'mode':'recovery','policy':'','revision':3,'busy':False})
+        state(b,{'mode':'recovery','policy':'','revision':3,'busy':False})
         planner=AsyncMock(return_value=behavior.decision({'action':'wait','goal':'standing'}))
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(3,'standing');backend.post.assert_not_called()
@@ -69,7 +83,7 @@ def test_interrupt_and_wait(monkeypatch):
 def test_stale_and_busy_not_eligible():
     b,_,_=context();assert b.eligible(1)
     b.state_at-=2;assert not b.eligible(1)
-    b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True});assert not b.eligible(1)
+    state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True});assert not b.eligible(1)
 
 
 def test_pose_socket_behavior_round_trip(monkeypatch):
@@ -85,10 +99,10 @@ def test_pose_socket_behavior_round_trip(monkeypatch):
     monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision({'action':'move','goal':'greet','prompt':'wave','wait':2})))
     with TestClient(app) as client:
         with client.websocket_connect(PATH,headers={'Authorization':'Bearer key'}) as ws:
-            ws.send_json({'type':'start','version':1,'recognize':True,'window':.2,'hop':.2})
-            assert 'behavior-v1' in ws.receive_json()['features']
+            ws.send_json({'type':'start','version':1,'recognize':True,'behavior_version':2,'window':.2,'hop':.2})
+            assert ws.receive_json()['features']==['behavior-v2']
             ws.send_json(sample(0,0));assert ws.receive_json()['type']=='pose_ready'
-            ws.send_json({'type':'behavior_state','mode':'autonomous','policy':'greet','revision':1,'busy':False})
+            ws.send_json({'type':'behavior_state','mode':'autonomous','policy':'greet','revision':1,'busy':False,'state_seq':1,'client_phase':'idle'})
             for i in range(1,15):
                 ws.send_json(sample(i,i/20));time.sleep(.03)
             for _ in range(20):
@@ -96,18 +110,18 @@ def test_pose_socket_behavior_round_trip(monkeypatch):
                 if e['type']=='behavior_motion':break
             else:pytest.fail('No generated motion')
             assert e['prompt']=='wave' and e['revision']==1
-            ws.send_json({'type':'behavior_ack','id':e['id'],'revision':1,'status':'finished'})
+            ws.send_json({'type':'behavior_ack','id':e['id'],'revision':1,'status':'finished','event_seq':1,'pose_seq':14,'pose_time':.7})
 
 
 def test_slow_recognition_while_idle():
     b,_,_=context()
     b.idle_since=1.0
     b.session.frames[-1]['time']=15.0
-    b.caption=(5.0,1.0,'standing still')
+    observe(b,(5.0,1.0,'standing still'))
     assert b.caption_state() is None
-    b.caption=(5.0,.5,'standing still')
-    assert b.caption_state()=='recognition'
-    b.caption=(5.0,1.0,'standing still')
+    observe(b,(5.0,.5,'standing still'))
+    assert b.caption_state() is None  # v2 accepts recent observations across idle transitions
+    observe(b,(5.0,1.0,'standing still'))
     b.session.frames[-1]['time']=36.0
     assert b.caption_state()=='stale_recognition'
 
@@ -198,14 +212,14 @@ def test_prefetch_before_completion_and_no_extra_llm(monkeypatch):
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(1,'standing')
         first=b.pending;assert first and first.end
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'walking',first.id,first.end)
         assert b.ready and b.ready.origin==first.id and b.ready.prompt=='turn'
         assert b.pending is first and planner.await_count==1
         assert [c.args[0] for c in ws.send_json.call_args_list if c.args[0]['type']=='behavior_motion']==[next(c.args[0] for c in ws.send_json.call_args_list if c.args[0]['type']=='behavior_motion')]
         assert backend.post.call_args_list[2].kwargs['json']['initialPose']==first.end
-        b.ack({'id':first.id,'revision':1,'status':'finished'})
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
+        finish(b,{'id':first.id,'revision':1,'status':'finished'})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
         await b.dispatch();assert b.pending is None  # Need a new pose frame after ACK.
         b.session.add(sample(2,1.1));await b.dispatch()
         assert b.pending.prompt=='turn' and b.ready is None and b.metrics['gap_seconds']<1
@@ -216,28 +230,28 @@ def test_boundary_mismatch_reconditions_and_interrupt_discards(monkeypatch):
     async def run():
         b,backend,ws=context();planner=AsyncMock(return_value=behavior.decision({'action':'move','prompt':'walk','steps':[{'action':'move','prompt':'turn'}]}));monkeypatch.setattr(behavior,'plan',planner)
         await b.run(1,'standing');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'walk',first.id,first.end);assert b.ready
-        b.ack({'id':first.id,'revision':1,'status':'finished'});b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
+        finish(b,{'id':first.id,'revision':1,'status':'finished'});state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
         p=sample(2,1.1);p['rotations']['rightUpperArm']=[0,0,1,0];b.session.add(p)
         await b.dispatch();assert b.pending is None and b.ready is None and b.steps[0]['prompt']=='turn'
         await b.run(1,'standing');assert b.pending and b.pending.prompt=='turn'
         assert backend.post.call_args_list[-2].kwargs['json']['initialPose']['rotations']['rightUpperArm']==[0,0,1,0]
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':2,'busy':True})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':2,'busy':True})
         assert b.pending is None and not b.steps and b.ready is None
     asyncio.run(run())
 
 
-def test_wait_after_clip_and_old_clients(monkeypatch):
+def test_wait_after_clip_and_loading_gate(monkeypatch):
     async def run():
         b,backend,ws=context();monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision({'action':'move','prompt':'walk','steps':[{'action':'wait','wait':8}]})))
         await b.run(1,'standing');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True})
         assert not b.valid_work(1,first.id)
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'walk',first.id,first.end)
         assert first.wait==8 and b.ready is None
-        b.ack({'id':first.id,'revision':1,'status':'finished'});assert b.next_at>time.monotonic()+7
+        finish(b,{'id':first.id,'revision':1,'status':'finished'});assert b.next_at>time.monotonic()+7
     asyncio.run(run())
 
 
@@ -245,14 +259,14 @@ def test_inflight_prefetch_finishes_after_ack(monkeypatch):
     async def run():
         b,backend,ws=context();monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision({'action':'move','prompt':'walk','steps':[{'action':'move','prompt':'turn'}]})))
         await b.run(1,'standing');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         entered=asyncio.Event();release=asyncio.Event()
         async def slow(path,**kwargs):
             if path=='/v1/motions':entered.set();await release.wait()
             return await generate(path,**kwargs)
         backend.post.side_effect=slow
         task=asyncio.create_task(b.run(1,'walk',first.id,first.end));await entered.wait()
-        b.ack({'id':first.id,'revision':1,'status':'finished'});b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False});b.session.add(sample(2,1.1))
+        finish(b,{'id':first.id,'revision':1,'status':'finished'});state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False});b.session.add(sample(2,1.1))
         release.set();await task
         assert b.pending and b.pending.prompt=='turn'
     asyncio.run(run())
@@ -260,7 +274,7 @@ def test_inflight_prefetch_finishes_after_ack(monkeypatch):
 
 def test_tick_prefetch_and_revision_cancel(monkeypatch):
     async def run():
-        b,backend,ws=context();b.caption=(1.05,1.0,'standing')
+        b,backend,ws=context();observe(b,(1.05,1.0,'standing'))
         b.idle_since=1.0
         monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision({'action':'move','prompt':'walk','steps':[{'action':'move','prompt':'turn'}]})))
         async def until(cond):
@@ -270,12 +284,12 @@ def test_tick_prefetch_and_revision_cancel(monkeypatch):
         try:
             await until(lambda:b.pending is not None)
             first=b.pending
-            b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+            state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
             await until(lambda:b.ready is not None)
             assert b.ready.prompt=='turn' and b.pending is first
-            b.state({'mode':'autonomous','policy':'walk naturally','revision':2,'busy':True})
+            state(b,{'mode':'autonomous','policy':'walk naturally','revision':2,'busy':True})
             assert b.ready is None and b.pending is None and not b.steps
-            b.ack({'id':first.id,'revision':1,'status':'finished'})
+            finish(b,{'id':first.id,'revision':1,'status':'finished'})
             assert len([c for c in ws.send_json.call_args_list if c.args[0]['type']=='behavior_motion'])==1
         finally:
             loop.cancel();await asyncio.gather(loop,return_exceptions=True);await b.close()
@@ -328,21 +342,21 @@ def test_get_up_requires_post_completion_recognition_and_replans(monkeypatch):
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(1,'lying on the floor');first=b.pending
         assert first.verify_after and not b.steps
-        b.state({'mode':'autonomous','policy':'dance upright','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'dance upright','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'lying',first.id,first.end)
         assert b.ready is None and planner.await_count==1
-        b.ack({'id':first.id,'revision':1,'status':'finished'})
-        b.state({'mode':'autonomous','policy':'dance upright','revision':1,'busy':False})
-        b.session.add(sample(2,1.1));b.caption=(1.1,0.5,'standing')
+        finish(b,{'id':first.id,'revision':1,'status':'finished'})
+        state(b,{'mode':'autonomous','policy':'dance upright','revision':1,'busy':False})
+        b.session.add(sample(2,1.1));observe(b,(1.1,0.5,'standing'))
         await b.run(1,'standing');assert planner.await_count==1 and b.pending is None
-        b.caption=(5.1,1.1,'still kneeling')
+        observe(b,(5.1,1.1,'still kneeling'))
         # Simulate a later frame without a discontinuity in the pose stream.
         b.session.frames[-1]['time']=5.1
         await b.run(1,'still kneeling');second=b.pending
         assert second.prompt=='rise from kneeling' and second.verify_after
         assert planner.call_args.args[1]['verification_required']=='get up'
-        b.ack({'id':second.id,'revision':1,'status':'finished'})
-        b.session.add(sample(3,5.15));b.caption=(9.2,5.2,'standing upright')
+        finish(b,{'id':second.id,'revision':1,'status':'finished'})
+        b.session.add(sample(3,5.15));observe(b,(9.2,5.2,'standing upright'))
         b.session.frames[-1]['time']=9.2
         await b.run(1,'standing upright')
         assert b.pending.prompt=='dance' and not b.pending.verify_after and not b.verification_prompt
@@ -357,12 +371,12 @@ def test_prefetched_prerequisite_is_replanned_from_actual_pose(monkeypatch):
             'steps':[{'action':'move','prompt':'stand up','verify_after':True},{'action':'move','prompt':'walk'}]}))
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(1,'standing');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'sitting down',first.id,first.end)
         assert first.verify_after and not b.ready and not b.steps and backend.post.await_count==2
-        b.ack({'id':first.id,'revision':1,'status':'finished'})
+        finish(b,{'id':first.id,'revision':1,'status':'finished'})
         assert b.verification_prompt=='sit down'
-        b.state({'mode':'autonomous','policy':'new policy','revision':2,'busy':False})
+        state(b,{'mode':'autonomous','policy':'new policy','revision':2,'busy':False})
         assert not b.verification_prompt and b.verification_since is None
     asyncio.run(run())
 
@@ -482,14 +496,14 @@ def test_complete_getup_is_initial_pose_only_and_zero_wait(monkeypatch):
 def test_recovery_chain_prefetches_only_prerequisites(monkeypatch,mode):
     async def run():
         b,backend,_=context()
-        b.state({'mode':mode,'policy':'walk naturally','revision':1,'busy':False})
+        state(b,{'mode':mode,'policy':'walk naturally','revision':1,'busy':False})
         planner=AsyncMock(return_value=behavior.decision(recovery_step('intermediate','roll to kneeling',
             steps=[recovery_step('standing','rise from kneeling')])))
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(1,'lying');first=b.pending
         assert first.transition_chain and not first.verify_after and first.wait==0
         assert 'targetPose' not in backend.post.call_args_list[0].kwargs['json']
-        b.state({'mode':mode,'policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':mode,'policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         # Exercise scheduler, not only direct worker entry.
         loop=asyncio.create_task(b.tick())
         try:
@@ -499,16 +513,16 @@ def test_recovery_chain_prefetches_only_prerequisites(monkeypatch,mode):
             assert planner.await_count==1
             assert 'targetPose' not in backend.post.call_args_list[2].kwargs['json']
             assert backend.post.call_args_list[2].kwargs['json']['initialPose']==first.end
-            b.ack({'id':first.id,'revision':1,'status':'finished'})
-            b.state({'mode':mode,'policy':'walk naturally','revision':1,'busy':False})
+            finish(b,{'id':first.id,'revision':1,'status':'finished'})
+            state(b,{'mode':mode,'policy':'walk naturally','revision':1,'busy':False})
             b.session.add(sample(2,1.1))
             async with asyncio.timeout(2):
                 while not b.pending: await asyncio.sleep(.01)
             last=b.pending;assert last.prompt=='rise from kneeling'
-            b.ack({'id':last.id,'revision':1,'status':'finished'})
+            finish(b,{'id':last.id,'revision':1,'status':'finished'})
             assert b.verification_prompt and b.verification_target=='standing'
             b.session.add(sample(3,1.15))
-            b.caption=(1.15,0.5,'kneeling')
+            observe(b,(1.15,0.5,'kneeling'))
             await asyncio.sleep(.1)
             assert planner.await_count==1 and b.pending is None
         finally:
@@ -550,9 +564,9 @@ def test_interruption_cancels_recovery_chain(monkeypatch):
         b,_,_=context()
         monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision(recovery_step('intermediate',steps=[recovery_step()]))))
         await b.run(1,'lying');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'lying',first.id,first.end);assert b.ready
-        b.state({'mode':'off','policy':'','revision':2,'busy':True})
+        state(b,{'mode':'off','policy':'','revision':2,'busy':True})
         assert not b.ready and not b.pending and not b.steps and not b.verification_target
     asyncio.run(run())
 
@@ -562,12 +576,12 @@ def test_failed_recovery_prefetch_returns_to_verification(monkeypatch):
         b,backend,_=context()
         monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision(recovery_step('intermediate',steps=[recovery_step()]))))
         await b.run(1,'lying');first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         backend.post.side_effect=RuntimeError('generation failed')
         await b.run(1,'lying',first.id,first.end)
         assert first.verify_after and not b.ready and not b.steps
-        b.ack({'id':first.id,'revision':1,'status':'finished'})
-        assert b.verification_prompt and not b.resume_observed
+        finish(b,{'id':first.id,'revision':1,'status':'finished'})
+        assert b.verification_prompt
     asyncio.run(run())
 
 
@@ -595,7 +609,7 @@ def test_upright_veto_geometry():
 def test_upright_recovery_skips_llm_and_generation(monkeypatch):
     async def run():
         b,backend,_ = context(); b.session.add(upright_sample(2,1.1))
-        b.state({'mode':'recovery','policy':'','revision':2,'busy':False})
+        state(b,{'mode':'recovery','policy':'','revision':2,'busy':False})
         planner = AsyncMock(return_value=behavior.decision(recovery_step()))
         monkeypatch.setattr(behavior,'plan',planner)
         await b.run(2,'lying down')
@@ -622,11 +636,11 @@ def test_upright_at_dispatch_drops_prefetched_recovery(monkeypatch):
         b,backend,_ = context()
         monkeypatch.setattr(behavior,'plan',AsyncMock(return_value=behavior.decision(recovery_step('intermediate',steps=[recovery_step()]))))
         await b.run(1,'lying'); first=b.pending
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':True,'playing_id':first.id})
         await b.run(1,'kneeling',first.id,first.end); assert b.ready
-        b.ack({'id':first.id,'revision':1,'status':'finished'})
+        finish(b,{'id':first.id,'revision':1,'status':'finished'})
         b.session.add(upright_sample(2,1.1))
-        b.state({'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
+        state(b,{'mode':'autonomous','policy':'walk naturally','revision':1,'busy':False})
         await b.dispatch()
         assert not b.ready and not b.pending and not b.steps
     asyncio.run(run())

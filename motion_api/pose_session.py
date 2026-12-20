@@ -84,7 +84,7 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
             if behavior is not None and behavior.verification_prompt and behavior.verification_since is not None and behavior.idle_since is not None:
                 checkpoint = (behavior.revision, behavior.verification_since)
                 span_needed = min(window, VERIFY_WINDOW)
-                if not s.frames or s.frames[-1]['time']-span_needed < (behavior.verification_since if behavior.version>=2 else max(behavior.verification_since, behavior.idle_since))-.001:
+                if not s.frames or s.frames[-1]['time']-span_needed < behavior.verification_since-.001:
                     continue
             item=s.window(span_needed)
             if item is None:
@@ -101,7 +101,7 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
             # Interpolation may use the preceding sample, so the provenance
             # includes the actual lower support frame, not just the next sample.
             seq_start=next((f['seq'] for f in reversed(s.frames) if f['time']<=end-span_needed+1e-8),s.frames[0]['seq'])
-            if behavior and behavior.version>=2 and checkpoint and seq_start<=behavior.checkpoint_seq:continue
+            if behavior and checkpoint and seq_start<=behavior.checkpoint_seq:continue
             try:
                 started=time.monotonic()
                 async with asyncio.timeout(30):
@@ -112,11 +112,11 @@ async def recognize_loop(ws,s,backend,window,hop,model,output_language=None,beha
                 text=result['text']
                 if not isinstance(text,str):raise ValueError('Invalid recognition response')
                 if behavior is not None:
-                    if behavior.version<2 or (rev==behavior.revision and text.strip()):
+                    if rev==behavior.revision and text.strip():
                         behavior.caption=(end,end-span_needed,text)
                         behavior.caption_revision=rev;behavior.caption_seq=(seq_start,seq_end);behavior.caption_id+=1
                         behavior.metrics['recognition_seconds']=round(time.monotonic()-started,3)
-                    elif behavior.version>=2:
+                    else:
                         progress.info('Pose recognition not adopted session=%s captured_revision=%s current_revision=%s',s.id[:8],rev,behavior.revision)
                 if behavior is not None and behavior.mode!='off':
                     progress.info('Pose recognition completed session=%s elapsed=%.3fs',s.id[:8],time.monotonic()-started)
@@ -149,22 +149,25 @@ async def pose_socket(ws:WebSocket):
         if not isinstance(model,str) or type(recognize) is not bool or type(window) not in (int,float) or type(hop) not in (int,float) or not .2<=hop<=window<=9.8 or abs(window*20-round(window*20))>1e-6 or model not in MODELS:raise ValueError('Invalid recognition settings')
         s=ws.app.state.poses.open()
         progress.info('Pose session=%s recognize=%s window=%s hop=%s', s.id[:8], recognize, window, hop)
-        await ws.send_json({'type':'ready','version':1,'session_id':s.id,'bones':BONES,'features':['behavior-v1','behavior-prefetch-v1','behavior-v2']})
-        if recognize:
-            behavior=Behavior(ws,s,window,version=2 if hello.get('behavior_version')==2 else 1)
+        enabled=recognize and hello.get('behavior_version')==2
+        await ws.send_json({'type':'ready','version':1,'session_id':s.id,'bones':BONES,'features':['behavior-v2'] if enabled else []})
+        if enabled:
+            behavior=Behavior(ws,s,window)
             behavior_task=asyncio.create_task(behavior.tick())
+        if recognize:
             worker=asyncio.create_task(recognize_loop(ws,s,ws.app.state.backends[REC],window,hop,model,output_language,behavior))
         while True:
             raw=await asyncio.wait_for(ws.receive_text(),5)
             if len(raw)>32768:raise ValueError('Pose frame too large')
             event=json.loads(raw)
             if isinstance(event,dict) and event.get('type') in ('behavior_state','behavior_ack'):
-                if behavior is not None:
-                    if event['type']=='behavior_state':behavior.state(event)
-                    else:
-                        behavior.ack(event)
-                        if behavior.version>=2 and type(event.get('event_seq')) is int:
-                            await ws.send_json({'type':'behavior_ack_received','event_seq':event['event_seq']})
+                if behavior is None:raise ValueError('Behavior requires behavior_version 2 and recognition')
+                if event['type']=='behavior_state':behavior.state(event)
+                else:
+                    seq=event.get('event_seq')
+                    if type(seq) is not int or seq<1:raise ValueError('Invalid behavior event sequence')
+                    behavior.ack(event)
+                    await ws.send_json({'type':'behavior_ack_received','event_seq':seq})
                 continue
             previous_epoch = s.epoch
             s.add(event)

@@ -1,3 +1,5 @@
+name: vrm-motion-engine
+
 services:
   motion-api:
     build: .

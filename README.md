@@ -184,4 +184,10 @@ VRM Motion Engine WebConsole の「統合設定」から共通 LLM/ASR，言語�
 
 ### 自律モーション（開発版）
 
-Motion LLM と VRMA-to-Text によるセッション単位の自律行動，立位復帰，行動指針を追加しました．初期状態は OFF です．[通信仕様と Studio の使用方法](docs/behavior-v1.md) を参照してください．
+Motion LLM と VRMA-to-Text によるセッション単位の自律行動，立位復帰，行動指針を追加しました．初期状態は OFF です．[通信仕様と Studio の使用方法](docs/behavior-v2.md) を参照してください．
+
+### v0.16.0への更新
+
+行動制御はbehavior-v2専用です．姿勢プロトコルversion 1と姿勢認識は維持します．旧クライアントの自律行動には更新が必要です．Composeの既定プロジェクト名は `vrm-motion-engine` になりました．旧名の既存環境では更新前に実際のプロジェクト名を `.env` の `COMPOSE_PROJECT_NAME` に設定すれば，既存ボリュームとコンテナを引き継げます．新しい名前に移行する場合は旧サービスを停止し，設定・モデルボリュームを移行してから起動してください．`down -v` は実行しないでください．
+
+直接Pythonで起動する場合は `make build-ui` でWebConsoleを再生成してください．Dockerでは通常のビルドに含まれます．

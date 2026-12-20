@@ -20,9 +20,6 @@ logger = logging.getLogger(__name__)
 progress = logging.getLogger("uvicorn.error")
 MAX_CAPTION_AGE = 30.0
 VERIFY_WINDOW = 2.0
-ACK_IDLE_GRACE = 2.0
-START_IDLE_GRACE = 8.0
-READY_MAX_AGE = 30.0
 
 RECOVERY = 'When clearly non-standing and idle, return naturally to a relaxed standing pose. If already standing or uncertain, wait.'
 
@@ -281,18 +278,16 @@ class Clip:
     goal: str
     deadline: float = 0.
     dispatched_at: float = 0.
-    ready_at: float = 0.
     observed_playing: bool = False
-    absent_since: float | None = None
     verify_after: bool = False
     transition_target: str | None = None
     transition_chain: bool = False
 
 
 class Behavior:
-    def __init__(self, ws, session, window, version=1):
+    def __init__(self, ws, session, window):
         self.ws, self.session, self.window = ws, session, window
-        self.version=version; self.state_seq=-1; self.caption_revision=None; self.caption_id=0
+        self.state_seq=-1; self.caption_revision=None; self.caption_id=0
         self.caption_seq=None; self.wait_caption_id=None; self.wait_kind=None
         self.checkpoint_seq=-1; self.work_epoch=0; self.loading_id=None;self.finish_time=None
         self.mode = 'off'; self.policy = ''; self.revision = -1
@@ -301,7 +296,7 @@ class Behavior:
         self.steps = deque(); self.playing_id = None
         self.next_at = 0.; self.pending = None; self.ready = None; self.worker = None
         self.completed_id = None; self.finished_at = None; self.finish_seq = -1
-        self.last_status = None; self.metrics = {}; self.resume_observed = False; self.pause_until = 0.; self.pause_seconds = 0.; self.working_prompt = ''
+        self.last_status = None; self.metrics = {}; self.pause_until = 0.; self.pause_seconds = 0.; self.working_prompt = ''
         self.verification_prompt = ''; self.verification_since = None; self.verification_target = None
         self.last_log_stage = None
 
@@ -310,7 +305,7 @@ class Behavior:
         if self.worker and not self.worker.done() and not self.worker.cancelling(): self.worker.cancel()
         self.pending = self.ready = None
         self.steps.clear(); self.completed_id = None; self.finished_at = None; self.finish_seq = -1
-        self.idle_since = None; self.resume_observed = False; self.last_status = None; self.pause_until = 0.; self.pause_seconds = 0.; self.working_prompt = ''
+        self.idle_since = None; self.last_status = None; self.pause_until = 0.; self.pause_seconds = 0.; self.working_prompt = ''
         self.verification_prompt = ''; self.verification_since = None; self.verification_target = None
 
     def state(self, event):
@@ -321,35 +316,31 @@ class Behavior:
         if mode not in ('off', 'recovery', 'autonomous') or not isinstance(policy, str) or len(policy)>2000 or type(rev) is not int or not 0<=rev<2**53 or type(busy) is not bool or (playing is not None and (not isinstance(playing,str) or len(playing)>64)):
             raise ValueError('Invalid behavior state')
         if rev < self.revision: return
-        if self.version>=2:
-            seq=event.get('state_seq')
-            if type(seq) is not int or seq<0:raise ValueError('Invalid state sequence')
-            if seq<=self.state_seq:
-                # Identical heartbeat refreshes liveness, not lifecycle state.
-                if seq==self.state_seq and rev==self.revision:self.state_at=time.monotonic()
-                return
-            self.state_seq=seq
-            loading=event.get('loading_id')
-            if loading is not None and (not isinstance(loading,str) or len(loading)>64):raise ValueError('Invalid loading id')
-            self.loading_id=loading
+        seq=event.get('state_seq')
+        if type(seq) is not int or seq<0:raise ValueError('Invalid state sequence')
+        if seq<=self.state_seq:
+            # Identical heartbeat refreshes liveness, not lifecycle state.
+            if seq==self.state_seq and rev==self.revision:self.state_at=time.monotonic()
+            return
+        self.state_seq=seq
+        loading=event.get('loading_id')
+        if loading is not None and (not isinstance(loading,str) or len(loading)>64):raise ValueError('Invalid loading id')
+        self.loading_id=loading
         now = time.monotonic()
-        if self.version>=2:
-            terminal=event.get('last_terminal')
-            if isinstance(terminal,dict) and terminal.get('session_id')==self.session.id:
-                self.ack(terminal)
+        terminal=event.get('last_terminal')
+        if isinstance(terminal,dict) and terminal.get('session_id')==self.session.id:
+            self.ack(terminal)
         changed = (rev, mode, policy) != (self.revision, self.mode, self.policy)
         if changed:
             self.discard(); self.next_at = 0.; self.metrics = {}
             self.goal = self.plan = ''; self.history.clear()
             self.last_log_stage = None
-            if self.version>=2:self.caption=None;self.caption_revision=None;self.caption_seq=None
+            self.caption=None;self.caption_revision=None;self.caption_seq=None
             progress.info('Autonomous state session=%s mode=%s revision=%s busy=%s', self.session.id[:8], mode, rev, busy)
-        elif self.version<2 and busy and not self.busy and not self.pending and (playing is None or playing != self.completed_id):
-            self.discard()
         if busy: self.idle_since = None
         elif self.idle_since is None and self.session.frames:
             self.idle_since = self.session.frames[-1]['time']
-            if self.version>=2 and self.verification_since is not None:
+            if self.verification_since is not None:
                 # The explicit completion boundary, not network arrival, is the
                 # start of the post-transition interval. UI pauses do not reset it.
                 self.idle_since=self.verification_since
@@ -357,41 +348,35 @@ class Behavior:
         self.busy_reason = reason if busy else ''
         if self.pending:
             p = self.pending
-            if playing == p.id and (self.version<2 or event.get('client_phase')=='playing'):p.observed_playing = True
-            if not busy and playing is None:
-                if p.absent_since is None:p.absent_since = now
-            else:p.absent_since = None
+            if playing == p.id and event.get('client_phase')=='playing':p.observed_playing = True
 
     def ack(self, event):
         p = self.pending
         if not p or event.get('id') != p.id or event.get('revision') != self.revision: return
         status = event.get('status')
         boundary_seq=event.get('pose_seq');boundary_time=event.get('pose_time')
-        if self.version>=2:
-            if status=='started':
-                p.observed_playing=True;return
-            # A finish may arrive without a start event: it is authoritative
-            # only with the renderer's exact completion boundary.
-            if status=='finished' and (type(boundary_seq) is not int or boundary_seq<0 or
-                    type(boundary_time) not in (int,float) or not math.isfinite(boundary_time) or boundary_time<0):
-                return
+        if status=='started':
+            p.observed_playing=True;return
+        # A finish may arrive without a start event: it is authoritative
+        # only with the renderer's exact completion boundary.
+        if status=='finished' and (type(boundary_seq) is not int or boundary_seq<0 or
+                type(boundary_time) not in (int,float) or not math.isfinite(boundary_time) or boundary_time<0):
+            return
         if status == 'finished':
             self.history.append(p.prompt); self.pending = None
             self.idle_since = self.session.frames[-1]['time'] if not self.busy and self.session.frames else None
             self.completed_id = p.id; self.finished_at = time.monotonic()
-            self.finish_seq = boundary_seq if self.version>=2 else (self.session.frames[-1]['seq'] if self.session.frames else -1)
-            self.finish_time=boundary_time if self.version>=2 else (self.session.frames[-1]['time'] if self.session.frames else None)
+            self.finish_seq = boundary_seq
+            self.finish_time=boundary_time
             self.pause_seconds = p.wait; self.pause_until = self.finished_at + p.wait
             self.next_at = max(self.next_at, self.pause_until)
-            self.resume_observed = self.mode == 'autonomous'
             if p.verify_after:
                 # No speculative continuation across an unverified transition.
                 self.ready = None; self.steps.clear(); self.plan = ''
                 self.verification_prompt = p.prompt
                 self.verification_target = 'standing' if p.transition_chain else p.transition_target
-                self.verification_since = boundary_time if self.version>=2 else (self.session.frames[-1]['time'] if self.session.frames else None)
+                self.verification_since = boundary_time
                 self.checkpoint_seq=self.finish_seq
-                self.resume_observed = False
         elif status in ('rejected', 'stopped'):
             self.discard(); self.next_at = time.monotonic()+.5
 
@@ -417,11 +402,9 @@ class Behavior:
         # after a reconnect or a history reset. Recover the idle marker here.
         if reset:
             self.caption = None;self.caption_revision=None;self.caption_seq=None
-            if self.version<2:self.discard()
-            else:
-                # New history epoch invalidates speculative data, not playback.
-                self.work_epoch+=1;self.ready=None;self.steps.clear();self.idle_since=None
-                if self.worker and not self.worker.done():self.worker.cancel()
+            # New history epoch invalidates speculative data, not playback.
+            self.work_epoch+=1;self.ready=None;self.steps.clear();self.idle_since=None
+            if self.worker and not self.worker.done():self.worker.cancel()
         if not self.busy and self.idle_since is None:
             self.idle_since = self.session.frames[-1]['time']
 
@@ -432,10 +415,9 @@ class Behavior:
     def valid_work(self, rev, origin):
         if not self.live(rev): return False
         if origin is None:
-            return (not self.pending and (self.version>=2 or self.eligible(rev)))
-        # The client explicitly identifies Engine-owned playback. Old clients
-        # remain supported but do not receive prefetch while busy.
-        return ((self.pending is not None and not self.pending.verify_after and self.pending.id == origin and ((self.pending.observed_playing and self.playing_id==origin) if self.version>=2 else (self.playing_id == origin or not self.busy)))
+            return not self.pending
+        # Prefetch requires confirmed Engine-owned playback.
+        return ((self.pending is not None and not self.pending.verify_after and self.pending.id == origin and self.pending.observed_playing and self.playing_id==origin)
                 or (self.pending is None and self.completed_id == origin))
 
     async def status(self, stage, detail=''):
@@ -443,10 +425,9 @@ class Behavior:
         next_prompt = self.ready.prompt if self.ready else (self.working_prompt or (self.steps[0]['prompt'] if self.steps else ''))
         info = {'current_prompt':current_prompt,'next_prompt':next_prompt,'goal':self.goal,
                 'queued_steps':len(self.steps),'metrics':dict(self.metrics)}
-        if self.version>=2:
-            info.update(client_phase='loading' if self.loading_id else 'playing' if self.playing_id else 'blocked' if self.busy else 'idle',
-                        recognition_id=self.caption_id,recognition_reason=self.caption_state() if self.session.frames else 'no_pose_frames',
-                        pending_id=self.pending.id if self.pending else None,finish_seq=self.finish_seq)
+        info.update(client_phase='loading' if self.loading_id else 'playing' if self.playing_id else 'blocked' if self.busy else 'idle',
+                    recognition_id=self.caption_id,recognition_reason=self.caption_state() if self.session.frames else 'no_pose_frames',
+                    pending_id=self.pending.id if self.pending else None,finish_seq=self.finish_seq)
         log_stage = (self.revision, stage, detail)
         if log_stage != self.last_log_stage:
             self.last_log_stage = log_stage
@@ -460,28 +441,24 @@ class Behavior:
         if not self.caption: return 'recognition'
         end, start, text = self.caption
         if not isinstance(text, str) or not text.strip(): return 'recognition'
-        if self.version>=2:
-            if self.caption_revision!=self.revision:return 'recognition'
-            if self.wait_caption_id is not None and self.caption_id<=self.wait_caption_id:return 'recognition'
-            if self.verification_prompt and (self.caption_seq is None or self.caption_seq[0]<=self.checkpoint_seq):return 'recognition'
+        if self.caption_revision!=self.revision:return 'recognition'
+        if self.wait_caption_id is not None and self.caption_id<=self.wait_caption_id:return 'recognition'
+        if self.verification_prompt and (self.caption_seq is None or self.caption_seq[0]<=self.checkpoint_seq):return 'recognition'
         if self.verification_prompt:
             if (self.verification_since is None or self.idle_since is None
-                    or start < (self.verification_since if self.version>=2 else max(self.verification_since, self.idle_since))-.001):
+                    or start < self.verification_since-.001):
                 return 'recognition'
-        if self.version<2 and ((self.mode == 'recovery' and not (self.steps and self.steps[0].get('transition_chain'))) or not (self.pending or self.resume_observed)):
-            if self.idle_since is None or start < self.idle_since-.05: return 'recognition'
         if self.session.frames[-1]['time']-end > MAX_CAPTION_AGE: return 'stale_recognition'
         return None
 
     def caption_detail(self):
         if not self.caption: return 'no_recognition_result'
-        if self.version>=2:
-            if self.caption_revision!=self.revision:return 'recognition_revision_mismatch'
-            if self.wait_caption_id is not None and self.caption_id<=self.wait_caption_id:return 'awaiting_new_recognition'
-            if self.verification_prompt and (self.caption_seq is None or self.caption_seq[0]<=self.checkpoint_seq):return 'awaiting_post_transition_window'
+        if self.caption_revision!=self.revision:return 'recognition_revision_mismatch'
+        if self.wait_caption_id is not None and self.caption_id<=self.wait_caption_id:return 'awaiting_new_recognition'
+        if self.verification_prompt and (self.caption_seq is None or self.caption_seq[0]<=self.checkpoint_seq):return 'awaiting_post_transition_window'
         end, start, text = self.caption
         if not isinstance(text, str) or not text.strip(): return 'empty_recognition_result'
-        if self.verification_prompt and (self.verification_since is None or self.idle_since is None or start < (self.verification_since if self.version>=2 else max(self.verification_since, self.idle_since))-.001):
+        if self.verification_prompt and (self.verification_since is None or self.idle_since is None or start < self.verification_since-.001):
             return 'awaiting_post_transition_window'
         if self.session.frames[-1]['time']-end > MAX_CAPTION_AGE: return 'recognition_result_stale'
         return 'awaiting_full_idle_window'
@@ -508,16 +485,14 @@ class Behavior:
             self.reject_recovery()
             await self.status('waiting', 'already_upright'); return
         # Re-check a predicted boundary against the actual displayed pose.
-        if (clip.origin is not None or self.version>=2) and not compatible(clip.start, self.pose()):
+        if not compatible(clip.start, self.pose()):
             self.ready = None
             self.steps.appendleft({'action':'move','prompt':clip.prompt,'duration':clip.duration,'wait':clip.wait,'goal':clip.goal,'plan':self.plan,'verify_after':clip.verify_after,'transition_target':clip.transition_target,'transition_chain':clip.transition_chain})
-            self.resume_observed = True
             await self.status('reconditioning')
             return
         self.ready = None; self.pending = clip; self.completed_id = None
         clip.dispatched_at = time.monotonic()
         clip.deadline = clip.dispatched_at + max(60,clip.duration+20)
-        clip.absent_since = None
         if self.finished_at is not None:
             self.metrics['gap_seconds'] = round(time.monotonic()-self.finished_at,3)
         self.finished_at = None
@@ -525,32 +500,11 @@ class Behavior:
         await self.status('playback')
 
     async def recover_stalled(self, now):
-        """Never infer successful playback from a missing ACK; re-observe instead."""
-        p = self.pending
-        reason = None
-        if self.version>=2:
-            if p and now>p.deadline:
-                await self.status('playback','completion_event_overdue')
-                return True
-            return False
-        if p and now > p.deadline:
-            reason = 'completion_timeout'
-        elif (p and p.absent_since is not None and not self.busy and self.playing_id is None
-              and self.live(self.revision)
-              and now-p.absent_since >= ACK_IDLE_GRACE
-              and (p.observed_playing or now-p.dispatched_at >= START_IDLE_GRACE)):
-            reason = 'completion_ack_missing'
-        elif (self.ready and not p and self.ready.ready_at and
-              now-max(self.ready.ready_at,self.next_at) > READY_MAX_AGE):
-            reason = 'prefetch_expired'
-        if not reason:return False
-        self.discard()
-        self.caption = None
-        self.plan = ''
-        self.next_at = now + .5
-        progress.warning('Autonomous recovery session=%s revision=%s reason=%s',self.session.id[:8],self.revision,reason)
-        await self.status('recovering',reason)
-        return True
+        """Report overdue completion; only an actual terminal event resolves playback."""
+        if self.pending and now > self.pending.deadline:
+            await self.status('playback','completion_event_overdue')
+            return True
+        return False
 
     async def tick(self):
         while True:
@@ -561,7 +515,6 @@ class Behavior:
                 await asyncio.gather(self.worker, return_exceptions=True); self.worker=None
             blocked = self.live_block(self.revision)
             if blocked:
-                if self.version<2 and (self.worker or self.ready or self.pending): self.discard()
                 await self.status('pose', blocked); continue
             if self.ready:
                 if self.pending: await self.status('prefetched')
@@ -577,7 +530,7 @@ class Behavior:
                 # recovery chain if the next prerequisite was lost.
                 if p.transition_chain and not p.verify_after and not self.steps:
                     p.verify_after = True
-                if (self.mode!='autonomous' and not (p.transition_chain and self.steps)) or p.verify_after or p.end is None or p.wait>0 or self.playing_id!=p.id or (self.version>=2 and not p.observed_playing) or time.monotonic()<self.next_at:
+                if (self.mode!='autonomous' and not (p.transition_chain and self.steps)) or p.verify_after or p.end is None or p.wait>0 or self.playing_id!=p.id or not p.observed_playing or time.monotonic()<self.next_at:
                     await self.status('playback');continue
                 origin, initial = p.id, p.end
             else:
@@ -640,9 +593,8 @@ class Behavior:
                 elif self.completed_id == origin:
                     self.verification_prompt = self.history[-1] if self.history else 'Previous motion'
                     self.verification_target = None
-                    self.verification_since = self.finish_time if self.version>=2 else self.session.frames[-1]['time']
+                    self.verification_since = self.finish_time
                     self.checkpoint_seq=self.finish_seq
-                    self.resume_observed = False
                 return
             if d.get('verify_after'):
                 # Drop any queued successors, even when the checkpoint was an
@@ -654,9 +606,8 @@ class Behavior:
                 # The whole get-up must be complete before ordinary activity.
                 d['duration'] = max(8, d['duration']); d['wait'] = 0
             if d['action']=='wait':
-                if self.version>=2:
-                    self.wait_kind='posture_uncertain' if d.get('posture_status')=='uncertain' else 'planned_pause'
-                    if d.get('posture_status')=='uncertain':self.wait_caption_id=used_caption
+                self.wait_kind='posture_uncertain' if d.get('posture_status')=='uncertain' else 'planned_pause'
+                if d.get('posture_status')=='uncertain':self.wait_caption_id=used_caption
                 if origin is not None:
                     # Apply a planned pause only AFTER the playing clip ends.
                     self.steps.appendleft(d)
@@ -695,7 +646,6 @@ class Behavior:
             self.metrics['generation_seconds']=round(time.monotonic()-started,3)
             self.working_prompt=''
             self.ready=Clip(uuid.uuid4().hex,data,d['prompt'],d['wait'],initial,end,origin,d['duration'],rev,self.goal,verify_after=d.get('verify_after',False),transition_target=d.get('transition_target'),transition_chain=d.get('transition_chain',False))
-            self.ready.ready_at=time.monotonic()
             if not self.pending and self.eligible(rev) and time.monotonic()>=self.next_at:await self.dispatch()
             else:await self.status('prefetched')
         except asyncio.CancelledError: raise
@@ -708,9 +658,8 @@ class Behavior:
                 elif self.completed_id == origin and self.session.frames:
                     self.verification_prompt = self.history[-1] if self.history else 'Interrupted recovery'
                     self.verification_target = 'standing'
-                    self.verification_since = self.finish_time if self.version>=2 else self.session.frames[-1]['time']
+                    self.verification_since = self.finish_time
                     self.checkpoint_seq=self.finish_seq
-                    self.resume_observed = False
             code=getattr(exc,'status_code',None)
             if code is None and getattr(exc,'response',None) is not None:code=exc.response.status_code
             reason=('Motion LLM not configured' if stage=='planning' and not current()['LLM_BASE_URL'] else type(exc).__name__)
