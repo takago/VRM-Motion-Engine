@@ -7,7 +7,7 @@ ALL = $(COMPOSE) --profile generation --profile recognition
 CAPTURE = VIDEO_ENABLED=1 $(COMPOSE) --profile capture
 EVERY = $(ALL) --profile capture
 ALL_CAPTURE = VIDEO_ENABLED=1 $(EVERY)
-.PHONY: init modules voice-module register-voice up up-api up-generation up-recognition down logs status test update config
+.PHONY: init modules voice-module register-voice prepare-model-dir up up-api up-generation up-recognition down logs status test update config
 init:
 	sh docker-init.sh
 register-voice:
@@ -19,7 +19,11 @@ voice-module:
 	@test -f backends/voice-to-vrma/pyproject.toml
 modules: voice-module
 	git submodule update --init --recursive
-up: modules
+# The default recognition bind mount must exist even when reusing an old .env.
+# Explicit custom VRMA_MODEL_DIR paths remain subject to Compose validation.
+prepare-model-dir:
+	mkdir -p models
+up: modules prepare-model-dir
 	@extra=$$($(ALL) config --format json | python3 motion_api/video_env.py --profile) && \
 	  $(ALL) $$extra up -d --build
 up-api: voice-module
@@ -27,7 +31,7 @@ up-api: voice-module
 up-generation: voice-module
 	git submodule update --init backends/text-to-vrma
 	sh tools/compose-up-service.sh text-to-vrma $(EVERY)
-up-recognition: voice-module
+up-recognition: voice-module prepare-model-dir
 	git submodule update --init backends/vrma-to-text
 	sh tools/compose-up-service.sh vrma-to-text $(EVERY)
 capture-module:
@@ -38,7 +42,7 @@ capture-config:
 	@$(CAPTURE) config --format json | python3 motion_api/video_env.py --require-local
 up-capture: voice-module capture-module capture-config
 	VIDEO_ENABLED=1 $(EVERY) up -d --build --no-deps motion-api video-to-vrma
-up-all: modules capture-module capture-config
+up-all: modules capture-module capture-config prepare-model-dir
 	$(ALL_CAPTURE) up -d --build
 down:
 	$(EVERY) down

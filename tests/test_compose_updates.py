@@ -111,3 +111,25 @@ def test_symlink_uses_physical_project_directory(fake_compose, tmp_path):
 def test_default_project_name_is_independent_of_checkout():
     import yaml
     assert yaml.safe_load((ROOT/'compose.yaml').read_text())['name']=='vrm-motion-engine'
+
+
+@pytest.mark.parametrize('target', ['up-recognition', 'up-all', 'up-api'])
+def test_default_model_dir_on_startup(fake_compose, tmp_path, target):
+    import shutil
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    shutil.copyfile(ROOT / 'Makefile', checkout / 'Makefile')
+    (checkout / 'tools').mkdir()
+    shutil.copyfile(ROOT / 'tools/compose-up-service.sh',
+                    checkout / 'tools/compose-up-service.sh')
+    # Reused configuration without running make init.
+    (checkout / '.env').write_text('VRMA_MODEL_DIR=./models\n')
+    assert not (checkout / 'models').exists()
+    run(fake_compose, target, cwd=checkout)
+    assert (checkout / 'models').is_dir() == (target != 'up-api')
+    if target != 'up-api':
+        # Preparing an existing model directory never overwrites its contents.
+        marker = checkout / 'models' / 'keep'
+        marker.write_text('existing model')
+        run(fake_compose, target, cwd=checkout)
+        assert marker.read_text() == 'existing model'
