@@ -1,4 +1,5 @@
 import {PoseSession} from "./pose-session.js";
+import {BehaviorSession} from "./behavior-session.js";
 import { $, msg, installIcons } from "./ui-common.js";
 import { createAPI, events } from "./api-client.js";
 import { createPlayer } from "./player.js";
@@ -6,47 +7,32 @@ import { ContinuousDemo } from "./continuous.js";
 import { voiceListen } from "./voice-record.js";
 
 installIcons();
-const stage = $("stage"), connection = createAPI(() => stopVoice(), loadDefaults), api = connection.api;
+const stage = $("stage"), connection = createAPI(() => {stopVoice();manualBehavior();poseSession.close();}, loadDefaults), api = connection.api;
 let loading = false, busy = false, controller, captureOwnsPlayer = false;
 let voiceSession = null;
-let behaviorMode='off',behaviorPolicy='',behaviorRevision=0,behaviorMotion=null,behaviorLoading=false;
-function behaviorEnded(status='finished'){
-  if(behaviorMotion){poseSession.ackBehavior(behaviorMotion,status);behaviorMotion=null;}
+function manualBehavior(){behavior.setMode('off');$('behaviorMode').value='off';$('behaviorStatus').textContent='手動操作';}
+function behaviorBlocked(){
+  if(!player.ready)return 'renderer_unavailable';
+  if(captureOwnsPlayer)return 'direct_control';
+  if(loading)return 'motion_loading';
+  if(busy||voiceSession)return 'other_motion';
+  if(player.playing)return 'motion_playback';
+  return '';
 }
-function stopBehavior(){
-  behaviorRevision++;
-  if(behaviorMotion){player.play(false);behaviorEnded('stopped');}
-}
-function manualBehavior(){stopBehavior();behaviorMode='off';$('behaviorMode').value='off';$('behaviorStatus').textContent='手動操作';}
-function behaviorState(){return {type:'behavior_state',mode:behaviorMode,policy:behaviorPolicy,revision:behaviorRevision,playing_id:behaviorMotion?.id??null,busy:busy||loading||!!voiceSession||captureOwnsPlayer||player.playing||behaviorLoading||!!behaviorMotion};}
 function onBehaviorStatus(e){
-  if(behaviorMode==='off'){if(e.type==='recognition_error')$('poseStatus').textContent='認識：'+e.detail;return;}
-  if(e.revision!=null&&e.revision!==behaviorRevision)return;
-  const labels={busy:'他の動作の終了待ち',pose:'新しい姿勢データ待ち',recognition:'動作認識待ち',stale_recognition:'認識結果が古いため再認識待ち',planning:'Motion LLMで行動を計画中',generation:'モーション生成中',waiting:'待機中',playback:'再生中',prefetch_planning:'次の行動を計画中',prefetch_generation:'次のモーションを生成中',prefetched:'先読み完了',reconditioning:'実際の姿勢から再生成中'};
+  if(behavior.mode==='off'){if(e.type==='recognition_error')$('poseStatus').textContent='認識：'+e.detail;return;}
+  if(e.revision!=null&&e.revision!==behavior.revision)return;
+  const labels={busy:'他の動作の終了待ち',pose:'新しい姿勢データ待ち',recognition:'動作認識待ち',stale_recognition:'認識結果が古いため再認識待ち',planning:'Motion LLMで行動を計画中',generation:'モーション生成中',waiting:'待機中',playback:'再生中',prefetch_planning:'次の行動を計画中',prefetch_generation:'次のモーションを生成中',prefetched:'先読み完了',reconditioning:'実際の姿勢から再生成中',recovering:'完了イベント待ち'};
   if(e.type==='recognition_error')$('behaviorStatus').textContent='動作認識エラー：'+e.detail;
   else if(e.type==='behavior_error')$('behaviorStatus').textContent=(labels[e.stage]||e.stage)+'：'+e.detail;
   else {
     const times={recognition_seconds:'認識',planning_seconds:'計画',generation_seconds:'生成',gap_seconds:'完了通知から次の送信'};
     const timing=Object.entries(e.metrics??{}).filter(([k,v])=>times[k]&&Number.isFinite(v)).map(([k,v])=>times[k]+': '+v.toFixed(2)+'秒').join(' / ');
-    const parts=[labels[e.stage]||e.stage,e.stage==='waiting'?e.detail+'秒':'',e.current_prompt?'再生：'+e.current_prompt:'',e.next_prompt?'次：'+e.next_prompt:'',timing].filter(Boolean);
+    const parts=[labels[e.stage]||e.stage,e.stage==='waiting'?(Number.isFinite(Number(e.detail))?e.detail+'秒':e.detail):e.detail||'',e.current_prompt?'再生：'+e.current_prompt:'',e.next_prompt?'次：'+e.next_prompt:'',timing].filter(Boolean);
     $('behaviorStatus').textContent=parts.join(' ｜ ');
-    $('behaviorStatus').title=[e.goal?'目的：'+e.goal:'',...parts].filter(Boolean).join('\n');
+    $('behaviorStatus').title=[e.goal?'目的：'+e.goal:'',...parts,`client: ${behavior.state().client_phase} / revision: ${behavior.revision} / ACK待ち: ${poseSession.events.size}`].filter(Boolean).join('\n');
   }
 }
-async function onBehavior(e){
-  if(behaviorMode==='off'||e.revision!==behaviorRevision||behaviorState().busy){poseSession.ackBehavior(e,'rejected');return;}
-  const sid=poseSession.sessionId();behaviorLoading=true;
-  try{
-    if(typeof e.vrma!=='string'||e.vrma.length>12*1024*1024)throw Error('VRMA size');
-    const bytes=Uint8Array.from(atob(e.vrma),c=>c.charCodeAt(0));
-    const file=new File([bytes],'behavior.vrma',{type:'model/gltf-binary'}),anim=await player.readMotion(file);
-    if(e.revision!==behaviorRevision||!sid||sid!==poseSession.sessionId()||busy||loading||voiceSession||captureOwnsPlayer||player.playing||behaviorMode==='off')throw Error('superseded');
-    player.setLoop(false);$('loop').setAttribute('aria-pressed','false');behaviorMotion=e;player.showMotion(file,anim,true);
-    $('behaviorStatus').textContent=(e.goal?e.goal+'：':'')+e.prompt;
-  }catch(err){if(behaviorMotion===e)behaviorMotion=null;poseSession.ackBehavior(e,'rejected');if(e.revision===behaviorRevision)$('behaviorStatus').textContent='再生できませんでした：'+err.message;}
-  finally{behaviorLoading=false;}
-}
-
 async function loadDefaults(){
   try{const v=await (await api("/v1/motions/defaults",{signal:AbortSignal.timeout(4000)})).json();
     for(const [id,key] of [["steps","steps"],["duration","duration"],["captureFPS","capture_fps"],["captureChunk","capture_chunk_duration"]])if(v[key]!=null)$(id).value=v[key];
@@ -56,9 +42,21 @@ async function loadDefaults(){
 const player = createPlayer({
   isContinuous: () => !!continuous.session,
   hasCurrentDemo: () => continuous.session?.current != null,
-  onEnded: () => {if(behaviorMotion)behaviorEnded();else if(continuous.session)continuous.ended();},
+  onEnded: () => {if(!behavior.ended()&&continuous.session)continuous.ended();},
 });
-const poseSession=new PoseSession({authenticated:connection.authenticated,authenticate:connection.cameraAuth,sample:player.samplePose,recognize:()=>$("poseRecognition").checked,onCaption:text=>$("poseCaption").textContent=text,onStatus:text=>$("poseStatus").textContent=text,behaviorState,onBehavior,onBehaviorStatus,onDisconnect:stopBehavior});
+const poseSession=new PoseSession({authenticated:connection.authenticated,authenticate:connection.cameraAuth,sample:player.samplePose,recognize:()=>$('poseRecognition').checked,onCaption:text=>$('poseCaption').textContent=text,onStatus:text=>$('poseStatus').textContent=text,behaviorState:()=>behavior.state(),onBehavior:e=>behavior.receive(e),onBehaviorStatus,onDisconnect:()=>{behavior.reset();$('poseCaption').textContent='';}});
+const behavior=new BehaviorSession({transport:poseSession,blocked:behaviorBlocked,
+  decode:async e=>{
+    if(typeof e.vrma!=='string'||e.vrma.length>12*1024*1024)throw Error('VRMA size');
+    const bytes=Uint8Array.from(atob(e.vrma),c=>c.charCodeAt(0));
+    const file=new File([bytes],'behavior.vrma',{type:'model/gltf-binary'});
+    return {file,anim:await player.readMotion(file)};
+  },
+  present:({file,anim})=>{player.setLoop(false);$('loop').setAttribute('aria-pressed','false');player.showMotion(file,anim,true);},
+  pause:()=>player.play(false),
+  onPrompt:e=>{$('behaviorStatus').textContent=(e.goal?e.goal+'：':'')+e.prompt;},
+  onError:err=>{$('behaviorStatus').textContent='再生できませんでした：'+err.message;},
+});
 const continuous = new ContinuousDemo({
   chooseNext: randomChoice,
   generate: (index, signal) => generateFile(choices[index][1], signal, choices[index][0] + ".vrma"),
@@ -131,7 +129,7 @@ async function local(fn) {
   }
 }
 $("home").onclick = player.home;
-$("play").onclick = () => {if(behaviorMotion||behaviorLoading){manualBehavior();return;}manualBehavior();player.togglePlay();};
+$("play").onclick = () => {if(behavior.active){manualBehavior();return;}manualBehavior();player.togglePlay();};
 $("rewind").onclick = () => {manualBehavior();player.seek(0);};
 $("loop").onclick = () => {manualBehavior();$("loop").setAttribute("aria-pressed", player.toggleLoop());};
 $("seek").oninput = (e) => {manualBehavior();player.seek(Number(e.target.value));};
@@ -408,7 +406,8 @@ $("stop").onclick = () => controller?.abort();
 $('behaviorApply').onclick=()=>{
   const mode=$('behaviorMode').value;
   if(mode!=='off'&&(!connection.authenticated()||!player.ready||busy||loading||voiceSession||captureOwnsPlayer)){msg('接続・モデル・動作状態を確認してください',true);return;}
-  stopBehavior();behaviorMode=mode;behaviorPolicy=$('behaviorPolicy').value.trim();
+  try{behavior.setMode(mode,$('behaviorPolicy').value.trim());}catch(e){msg(e.message,true);return;}
+  $('poseCaption').textContent='';
   if(mode!=='off'){$('poseRecognition').checked=true;player.play(false);}
   $('behaviorStatus').textContent=mode==='off'?'OFF':'Engineの認識・計画待ち';
 };
@@ -429,8 +428,10 @@ window.motionCaptureStudio = {
   cameraAuth: connection.cameraAuth,
   poseFields:()=>poseSession.fields(),
   begin() {
-    if (!player.ready || loading || busy || voiceSession || !player.beginCapture()) return false;
-    manualBehavior();captureOwnsPlayer = busy = true;
+    if (!player.ready || loading || busy || voiceSession) return false;
+    manualBehavior();
+    if(!player.beginCapture())return false;
+    captureOwnsPlayer = busy = true;
     lock();
     $("stop").hidden = true;
     for (const id of ["loop", "play", "seek", "rewind", "speed"]) $(id).disabled = true;
